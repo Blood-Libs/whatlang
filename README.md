@@ -1,7 +1,7 @@
 # `whatlang` — Pure Blood Natural Language & Unicode Script Detection
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/whatlang@v0.1.0 --name whatlang` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/whatlang@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, high-performance **natural language and Unicode writing system detection library**
@@ -123,6 +123,27 @@ assert whatlang.detect_script_bytes("Привет всем!") == .Some(.Cyrillic
 - Inputs larger than 1,024 bytes automatically fall back from the zero-allocation stack
   trigram tables (Tiers 1 & 2) to a dynamically grown open-addressing table (Tier 3) to
   preserve exact parity on arbitrarily large documents without stack-size limits.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `whatlang` 0.18.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`14763891770693036224`), ABBA interleaving, and `5×` liveness gates. Full harness and all 290 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 281-whatlang Benchmark Workload (Multilingual Natural Language & Script Identification)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 5.319 ms/call | 35.084 ms/call | **Blood 6.60× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2204 KiB | 2664 KiB | -17% |
+| **Native ELF binary** (stripped release) | 268.9 KiB | 556.6 KiB | -52% |
+| **Release build time** (cold) | 2.5s | 4.7s | 1.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 6.101 ms/call | 50.791 ms/call | **Blood 8.32× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 126.5 KiB / **65.8 KiB** | 283.7 KiB / 76.4 KiB | -14% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 109.6 KiB / **62.5 KiB** | 256.1 KiB / 72.1 KiB | -13% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0` (0.79s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 6.60× faster natively** (`5.319 ms` vs `35.084 ms`) and **Blood is 8.32× faster in WASM32** (-13% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -17% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
