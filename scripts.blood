@@ -1,0 +1,510 @@
+/// Zero-allocation Unicode script classifier and SIMD-accelerated script
+/// detector matching all 25 writing systems of `whatlang 0.18.0`.
+namespace whatlang
+
+// Priority indices matching `whatlang 0.18.0` `raw_detect_script` initial order:
+priv const SIDX_LATIN: u64 = 0u64
+priv const SIDX_CYRILLIC: u64 = 1u64
+priv const SIDX_ARABIC: u64 = 2u64
+priv const SIDX_MANDARIN: u64 = 3u64
+priv const SIDX_DEVANAGARI: u64 = 4u64
+priv const SIDX_HEBREW: u64 = 5u64
+priv const SIDX_ETHIOPIC: u64 = 6u64
+priv const SIDX_GEORGIAN: u64 = 7u64
+priv const SIDX_BENGALI: u64 = 8u64
+priv const SIDX_HANGUL: u64 = 9u64
+priv const SIDX_HIRAGANA: u64 = 10u64
+priv const SIDX_KATAKANA: u64 = 11u64
+priv const SIDX_GREEK: u64 = 12u64
+priv const SIDX_KANNADA: u64 = 13u64
+priv const SIDX_TAMIL: u64 = 14u64
+priv const SIDX_THAI: u64 = 15u64
+priv const SIDX_GUJARATI: u64 = 16u64
+priv const SIDX_GURMUKHI: u64 = 17u64
+priv const SIDX_TELUGU: u64 = 18u64
+priv const SIDX_MALAYALAM: u64 = 19u64
+priv const SIDX_ORIYA: u64 = 20u64
+priv const SIDX_MYANMAR: u64 = 21u64
+priv const SIDX_SINHALA: u64 = 22u64
+priv const SIDX_KHMER: u64 = 23u64
+priv const SIDX_ARMENIAN: u64 = 24u64
+priv const SIDX_NONE: u64 = 255u64
+
+priv const PRIORITY_SCRIPTS: [Script; 25] = [
+    .Latin, .Cyrillic, .Arabic, .Mandarin, .Devanagari,
+    .Hebrew, .Ethiopic, .Georgian, .Bengali, .Hangul,
+    .Hiragana, .Katakana, .Greek, .Kannada, .Tamil,
+    .Thai, .Gujarati, .Gurmukhi, .Telugu, .Malayalam,
+    .Oriya, .Myanmar, .Sinhala, .Khmer, .Armenian,
+]
+
+/// Returns `true` if Unicode scalar `cp` is an ASCII stop character
+/// (`0x00..=0x40`, `0x5B..=0x60`, or `0x7B..=0x7E`), matching `whatlang::utils::is_stop_char`.
+@inline(always)
+pub fn is_stop_char(cp: u32) -> bool {
+    cp <= 0x40u32 || (cp >= 0x5Bu32 && cp <= 0x60u32) || (cp >= 0x7Bu32 && cp <= 0x7Eu32)
+}
+
+/// Decodes one UTF-8 scalar starting at `at` (`at < end`), returning `(codepoint, next_offset)`.
+/// Valid UTF-8 is decoded identically to RFC 3629; malformed byte sequences yield `U+FFFD`
+/// and advance by 1 byte without trapping.
+@inline(always)
+@overflow(wrap)
+priv fn decode_utf8_at(b: [u8], at: u64, end: u64) -> (u32, u64) {
+    let b0: u8 = b[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), at + 1u64)
+    }
+    if b0 < 0xC2u8 {
+        return (0xFFFDu32, at + 1u64)
+    }
+    if b0 < 0xE0u8 {
+        if at + 2u64 > end {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let b1: u8 = b[at + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let cp: u32 = (((b0 & 0x1Fu8).to_u32()) << 6u32) | ((b1 & 0x3Fu8).to_u32())
+        return (cp, at + 2u64)
+    }
+    if b0 < 0xF0u8 {
+        if at + 3u64 > end {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let b1: u8 = b[at + 1u64]
+        let b2: u8 = b[at + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+            return (0xFFFDu32, at + 1u64)
+        }
+        if (b0 == 0xE0u8 && b1 < 0xA0u8) || (b0 == 0xEDu8 && b1 >= 0xA0u8) {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let cp: u32 = (((b0 & 0x0Fu8).to_u32()) << 12u32)
+            | (((b1 & 0x3Fu8).to_u32()) << 6u32)
+            | ((b2 & 0x3Fu8).to_u32())
+        return (cp, at + 3u64)
+    }
+    if b0 <= 0xF4u8 {
+        if at + 4u64 > end {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let b1: u8 = b[at + 1u64]
+        let b2: u8 = b[at + 2u64]
+        let b3: u8 = b[at + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return (0xFFFDu32, at + 1u64)
+        }
+        if (b0 == 0xF0u8 && b1 < 0x90u8) || (b0 == 0xF4u8 && b1 >= 0x90u8) {
+            return (0xFFFDu32, at + 1u64)
+        }
+        let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18u32)
+            | (((b1 & 0x3Fu8).to_u32()) << 12u32)
+            | (((b2 & 0x3Fu8).to_u32()) << 6u32)
+            | ((b3 & 0x3Fu8).to_u32())
+        return (cp, at + 4u64)
+    }
+    (0xFFFDu32, at + 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Per-script Unicode range predicates (exact parity with src/scripts/chars.rs)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn is_latin_char(cp: u32) -> bool {
+    (cp >= 0x0061u32 && cp <= 0x007Au32)
+        || (cp >= 0x0041u32 && cp <= 0x005Au32)
+        || (cp >= 0x0080u32 && cp <= 0x02AFu32)
+        || (cp >= 0x1D00u32 && cp <= 0x1DBFu32)
+        || (cp >= 0x1E00u32 && cp <= 0x1EFFu32)
+        || (cp >= 0x2100u32 && cp <= 0x214Fu32)
+        || (cp >= 0x2C60u32 && cp <= 0x2C7Fu32)
+        || (cp >= 0xA720u32 && cp <= 0xA7FFu32)
+        || (cp >= 0xAB30u32 && cp <= 0xAB6Fu32)
+}
+
+@inline(always)
+pub fn is_cyrillic_char(cp: u32) -> bool {
+    (cp >= 0x0400u32 && cp <= 0x0484u32)
+        || (cp >= 0x0487u32 && cp <= 0x052Fu32)
+        || (cp >= 0x2DE0u32 && cp <= 0x2DFFu32)
+        || (cp >= 0xA640u32 && cp <= 0xA69Du32)
+        || cp == 0x1D2Bu32
+        || cp == 0x1D78u32
+        || cp == 0xA69Fu32
+}
+
+@inline(always)
+pub fn is_arabic_char(cp: u32) -> bool {
+    (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0750u32 && cp <= 0x07FFu32)
+        || (cp >= 0x08A0u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+        || (cp >= 0x10E60u32 && cp <= 0x10E7Fu32)
+        || (cp >= 0x1EE00u32 && cp <= 0x1EEFFu32)
+}
+
+@inline(always)
+pub fn is_devanagari_char(cp: u32) -> bool {
+    (cp >= 0x0900u32 && cp <= 0x097Fu32)
+        || (cp >= 0xA8E0u32 && cp <= 0xA8FFu32)
+        || (cp >= 0x1CD0u32 && cp <= 0x1CFFu32)
+}
+
+@inline(always)
+pub fn is_ethiopic_char(cp: u32) -> bool {
+    (cp >= 0x1200u32 && cp <= 0x139Fu32)
+        || (cp >= 0x2D80u32 && cp <= 0x2DDFu32)
+        || (cp >= 0xAB00u32 && cp <= 0xAB2Fu32)
+}
+
+@inline(always)
+pub fn is_hebrew_char(cp: u32) -> bool {
+    cp >= 0x0590u32 && cp <= 0x05FFu32
+}
+
+@inline(always)
+pub fn is_georgian_char(cp: u32) -> bool {
+    cp >= 0x10A0u32 && cp <= 0x10FFu32
+}
+
+@inline(always)
+pub fn is_mandarin_char(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FCCu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DB5u32)
+        || (cp >= 0x2E80u32 && cp <= 0x2E99u32)
+        || (cp >= 0x2E9Bu32 && cp <= 0x2EF3u32)
+        || (cp >= 0x2F00u32 && cp <= 0x2FD5u32)
+        || cp == 0x3005u32
+        || cp == 0x3007u32
+        || (cp >= 0x3021u32 && cp <= 0x3029u32)
+        || (cp >= 0x3038u32 && cp <= 0x303Bu32)
+        || (cp >= 0xF900u32 && cp <= 0xFA6Du32)
+        || (cp >= 0xFA70u32 && cp <= 0xFAD9u32)
+}
+
+@inline(always)
+pub fn is_bengali_char(cp: u32) -> bool {
+    cp >= 0x0980u32 && cp <= 0x09FFu32
+}
+
+@inline(always)
+pub fn is_hiragana_char(cp: u32) -> bool {
+    cp >= 0x3040u32 && cp <= 0x309Fu32
+}
+
+@inline(always)
+pub fn is_katakana_char(cp: u32) -> bool {
+    cp >= 0x30A0u32 && cp <= 0x30FFu32
+}
+
+@inline(always)
+pub fn is_hangul_char(cp: u32) -> bool {
+    (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+        || (cp >= 0x3200u32 && cp <= 0x32FFu32)
+        || (cp >= 0xA960u32 && cp <= 0xA97Fu32)
+        || (cp >= 0xD7B0u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFFEFu32)
+}
+
+@inline(always)
+pub fn is_greek_char(cp: u32) -> bool {
+    cp >= 0x0370u32 && cp <= 0x03FFu32
+}
+
+@inline(always)
+pub fn is_kannada_char(cp: u32) -> bool {
+    cp >= 0x0C80u32 && cp <= 0x0CFFu32
+}
+
+@inline(always)
+pub fn is_tamil_char(cp: u32) -> bool {
+    cp >= 0x0B80u32 && cp <= 0x0BFFu32
+}
+
+@inline(always)
+pub fn is_thai_char(cp: u32) -> bool {
+    cp >= 0x0E00u32 && cp <= 0x0E7Fu32
+}
+
+@inline(always)
+pub fn is_gujarati_char(cp: u32) -> bool {
+    cp >= 0x0A80u32 && cp <= 0x0AFFu32
+}
+
+@inline(always)
+pub fn is_gurmukhi_char(cp: u32) -> bool {
+    cp >= 0x0A00u32 && cp <= 0x0A7Fu32
+}
+
+@inline(always)
+pub fn is_telugu_char(cp: u32) -> bool {
+    cp >= 0x0C00u32 && cp <= 0x0C7Fu32
+}
+
+@inline(always)
+pub fn is_malayalam_char(cp: u32) -> bool {
+    cp >= 0x0D00u32 && cp <= 0x0D7Fu32
+}
+
+@inline(always)
+pub fn is_oriya_char(cp: u32) -> bool {
+    cp >= 0x0B00u32 && cp <= 0x0B7Fu32
+}
+
+@inline(always)
+pub fn is_myanmar_char(cp: u32) -> bool {
+    cp >= 0x1000u32 && cp <= 0x109Fu32
+}
+
+@inline(always)
+pub fn is_sinhala_char(cp: u32) -> bool {
+    cp >= 0x0D80u32 && cp <= 0x0DFFu32
+}
+
+@inline(always)
+pub fn is_khmer_char(cp: u32) -> bool {
+    (cp >= 0x1780u32 && cp <= 0x17FFu32) || (cp >= 0x19E0u32 && cp <= 0x19FFu32)
+}
+
+@inline(always)
+pub fn is_armenian_char(cp: u32) -> bool {
+    (cp >= 0x0530u32 && cp <= 0x058Fu32) || (cp >= 0xFB13u32 && cp <= 0xFB17u32)
+}
+
+/// Fast range-dispatched script classification for non-ASCII Unicode scalars (`cp >= 0x80`).
+/// Returns `0..24` (priority script index) or `SIDX_NONE` (`255`).
+@inline(always)
+priv fn classify_non_ascii_script(cp: u32) -> u64 {
+    if cp <= 0x02AFu32 {
+        return SIDX_LATIN
+    }
+    if cp < 0x1000u32 {
+        if cp < 0x0600u32 {
+            if cp >= 0x0400u32 {
+                if cp <= 0x052Fu32 {
+                    if cp != 0x0485u32 && cp != 0x0486u32 {
+                        return SIDX_CYRILLIC
+                    }
+                    return SIDX_NONE
+                }
+                if cp <= 0x058Fu32 {
+                    return SIDX_ARMENIAN
+                }
+                return SIDX_HEBREW
+            }
+            if cp >= 0x0370u32 {
+                return SIDX_GREEK
+            }
+            return SIDX_NONE
+        }
+        if cp <= 0x08FFu32 {
+            if cp <= 0x06FFu32 || cp >= 0x08A0u32 || (cp >= 0x0750u32 && cp <= 0x07FFu32) {
+                return SIDX_ARABIC
+            }
+            return SIDX_NONE
+        }
+        // 0x0900..=0x0FFF: clean 128-codepoint Indic + Thai blocks
+        let block: u32 = cp >> 7u32
+        return match block {
+            18u32 => SIDX_DEVANAGARI // 0x0900..0x097F
+            19u32 => SIDX_BENGALI    // 0x0980..0x09FF
+            20u32 => SIDX_GURMUKHI   // 0x0A00..0x0A7F
+            21u32 => SIDX_GUJARATI   // 0x0A80..0x0AFF
+            22u32 => SIDX_ORIYA      // 0x0B00..0x0B7F
+            23u32 => SIDX_TAMIL      // 0x0B80..0x0BFF
+            24u32 => SIDX_TELUGU     // 0x0C00..0x0C7F
+            25u32 => SIDX_KANNADA    // 0x0C80..0x0CFF
+            26u32 => SIDX_MALAYALAM  // 0x0D00..0x0D7F
+            27u32 => SIDX_SINHALA    // 0x0D80..0x0DFF
+            28u32 => SIDX_THAI       // 0x0E00..0x0E7F
+            _ => SIDX_NONE
+        }
+    }
+    // Hot CJK / Hangul / Kana / Vietnamese Latin blocks
+    if cp >= 0x4E00u32 && cp <= 0x9FCCu32 {
+        return SIDX_MANDARIN
+    }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 {
+        return SIDX_HANGUL
+    }
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 {
+        if cp <= 0x309Fu32 {
+            return SIDX_HIRAGANA
+        }
+        return SIDX_KATAKANA
+    }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 {
+        return SIDX_LATIN
+    }
+    if cp >= 0x3400u32 && cp <= 0x4DB5u32 {
+        return SIDX_MANDARIN
+    }
+    if cp < 0x3400u32 {
+        if cp <= 0x109Fu32 { return SIDX_MYANMAR }
+        if cp <= 0x10FFu32 { return SIDX_GEORGIAN }
+        if cp <= 0x11FFu32 { return SIDX_HANGUL }
+        if cp <= 0x139Fu32 { return SIDX_ETHIOPIC }
+        if cp >= 0x1780u32 && cp <= 0x17FFu32 { return SIDX_KHMER }
+        if cp >= 0x19E0u32 && cp <= 0x19FFu32 { return SIDX_KHMER }
+        if cp >= 0x1CD0u32 && cp <= 0x1CFFu32 { return SIDX_DEVANAGARI }
+        if cp >= 0x1D00u32 && cp <= 0x1DBFu32 { return SIDX_LATIN }
+        if cp >= 0x2100u32 && cp <= 0x214Fu32 { return SIDX_LATIN }
+        if cp >= 0x2C60u32 && cp <= 0x2C7Fu32 { return SIDX_LATIN }
+        if cp >= 0x2D80u32 && cp <= 0x2DDFu32 { return SIDX_ETHIOPIC }
+        if cp >= 0x2DE0u32 && cp <= 0x2DFFu32 { return SIDX_CYRILLIC }
+        if cp >= 0x2E80u32 && cp <= 0x303Bu32 {
+            if is_mandarin_char(cp) { return SIDX_MANDARIN }
+            return SIDX_NONE
+        }
+        if (cp >= 0x3130u32 && cp <= 0x318Fu32) || (cp >= 0x3200u32 && cp <= 0x32FFu32) {
+            return SIDX_HANGUL
+        }
+        return SIDX_NONE
+    }
+    // cp >= 0xA000
+    if cp >= 0xA640u32 && cp <= 0xA69Fu32 {
+        if cp != 0xA69Eu32 { return SIDX_CYRILLIC }
+        return SIDX_NONE
+    }
+    if cp >= 0xA720u32 && cp <= 0xA7FFu32 { return SIDX_LATIN }
+    if cp >= 0xA8E0u32 && cp <= 0xA8FFu32 { return SIDX_DEVANAGARI }
+    if cp >= 0xA960u32 && cp <= 0xA97Fu32 { return SIDX_HANGUL }
+    if cp >= 0xAB00u32 && cp <= 0xAB2Fu32 { return SIDX_ETHIOPIC }
+    if cp >= 0xAB30u32 && cp <= 0xAB6Fu32 { return SIDX_LATIN }
+    if cp >= 0xD7B0u32 && cp <= 0xD7FFu32 { return SIDX_HANGUL }
+    if cp >= 0xF900u32 && cp <= 0xFAD9u32 {
+        if cp != 0xFA6Eu32 && cp != 0xFA6Fu32 { return SIDX_MANDARIN }
+        return SIDX_NONE
+    }
+    if cp >= 0xFB13u32 && cp <= 0xFB17u32 { return SIDX_ARMENIAN }
+    if (cp >= 0xFB50u32 && cp <= 0xFDFFu32) || (cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
+        return SIDX_ARABIC
+    }
+    if cp >= 0xFF00u32 && cp <= 0xFFEFu32 { return SIDX_HANGUL }
+    if (cp >= 0x10E60u32 && cp <= 0x10E7Fu32) || (cp >= 0x1EE00u32 && cp <= 0x1EEFFu32) {
+        return SIDX_ARABIC
+    }
+    SIDX_NONE
+}
+
+/// Summary of script character counts from a single zero-allocation pass.
+@derive(Copy, Eq, Show)
+priv struct RawScriptInfo {
+    main: Option<Script>
+    mandarin_count: u32
+    hiragana_count: u32
+    katakana_count: u32
+}
+
+/// Zero-allocation SIMD-accelerated script detector over UTF-8 bytes.
+@overflow(wrap)
+priv fn raw_detect_script_bytes(input: [u8]) -> RawScriptInfo {
+    let counts: [u32; 25] = [0u32; 25]
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+
+    // SIMD 32-byte fast path for ASCII-heavy spans (counts ASCII Latin letters at 32 B/iter)
+    if n >= 32u64 {
+        let v80: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+        let v20: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let va: simd<u8, 32> = std.simd.u8x32.splat(0x61u8)
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0x7Au8)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            if input[i] >= 0x80u8 {
+                let dec: (u32, u64) = decode_utf8_at(input, i, n)
+                let sidx: u64 = classify_non_ascii_script(dec.0)
+                if sidx < 25u64 {
+                    counts[sidx] += 1u32
+                }
+                i = dec.1
+                continue
+            }
+            let v: simd<u8, 32> = std.simd.u8x32.load(input, i)
+            let non_ascii: u32 = (v >= v80).bitmask()
+            if non_ascii == 0u32 {
+                let lo: simd<u8, 32> = v | v20
+                let letters: u32 = ((lo >= va) & (lo <= vz)).bitmask()
+                counts[SIDX_LATIN] += letters.popcount()
+                i += 32u64
+            } else {
+                // Consume leading ASCII bytes before the first non-ASCII byte
+                let lead: u64 = non_ascii.trailing_zeros().to_u64()
+                if lead > 0u64 {
+                    let lo: simd<u8, 32> = v | v20
+                    let mask_lead: u32 = (1u32 << lead.to_u32()) - 1u32
+                    let letters: u32 = ((lo >= va) & (lo <= vz)).bitmask() & mask_lead
+                    counts[SIDX_LATIN] += letters.popcount()
+                    i += lead
+                }
+                let dec: (u32, u64) = decode_utf8_at(input, i, n)
+                let sidx: u64 = classify_non_ascii_script(dec.0)
+                if sidx < 25u64 {
+                    counts[sidx] += 1u32
+                }
+                i = dec.1
+            }
+        }
+    }
+
+    // Scalar tail / short inputs
+    while i < n {
+        let b0: u8 = input[i]
+        if b0 < 0x80u8 {
+            let lo: u8 = b0 | 0x20u8
+            if lo >= 0x61u8 && lo <= 0x7Au8 {
+                counts[SIDX_LATIN] += 1u32
+            }
+            i += 1u64
+        } else {
+            let dec: (u32, u64) = decode_utf8_at(input, i, n)
+            let sidx: u64 = classify_non_ascii_script(dec.0)
+            if sidx < 25u64 {
+                counts[sidx] += 1u32
+            }
+            i = dec.1
+        }
+    }
+
+    let best_idx: u64 = 0u64
+    let best_count: u32 = 0u32
+    let k: u64 = 0u64
+    while k < 25u64 {
+        let c: u32 = counts[k]
+        if c > best_count {
+            best_count = c
+            best_idx = k
+        }
+        k += 1u64
+    }
+
+    let main: Option<Script> = if best_count > 0u32 {
+        .Some(PRIORITY_SCRIPTS[best_idx])
+    } else {
+        .None
+    }
+
+    RawScriptInfo {
+        main,
+        mandarin_count: counts[SIDX_MANDARIN],
+        hiragana_count: counts[SIDX_HIRAGANA],
+        katakana_count: counts[SIDX_KATAKANA],
+    }
+}
+
+/// Detects the dominant Unicode writing system of `input` bytes with zero heap allocations.
+pub fn detect_script_bytes(input: [u8]) -> Option<Script> {
+    raw_detect_script_bytes(input).main
+}
+
+/// Detects the dominant Unicode writing system of `text` with zero heap allocations.
+@inline(always)
+pub fn detect_script(text: str) -> Option<Script> {
+    detect_script_bytes(text)
+}

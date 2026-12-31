@@ -1,0 +1,288 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `whatlang`.
+namespace whatlang
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_detect_script_bytes() -> u64 {
+    let acc: u64 = 0u64
+    if detect_script_bytes("Hello world! This is a pure ASCII sentence longer than thirty-two bytes for SIMD!") == .Some(.Latin) { acc += 1u64 }
+    if detect_script_bytes("Привет мир! Благодаря Эсперанто вы обрётете друзей по всему миру.") == .Some(.Cyrillic) { acc += 1u64 }
+    if detect_script_bytes("مرحبا بكم في اختبار الكشف عن النظام الكتابي العربي") == .Some(.Arabic) { acc += 1u64 }
+    if detect_script_bytes("हिमालयी वन चिड़िया की एक प्रजाति है") == .Some(.Devanagari) { acc += 1u64 }
+    if detect_script_bytes("היסטוריה והתפתחות של האלפבית העברי") == .Some(.Hebrew) { acc += 1u64 }
+    if detect_script_bytes("人人生而自由，在尊严和权利上一律平等。") == .Some(.Mandarin) { acc += 1u64 }
+    if detect_script_bytes("한국어는 대한민국의 공용어입니다") == .Some(.Hangul) { acc += 1u64 }
+    if detect_script_bytes("Ελληνική γλώσσα") == .Some(.Greek) { acc += 1u64 }
+    if detect_script_bytes("ภาษาไทย") == .Some(.Thai) { acc += 1u64 }
+    if detect_script_bytes("1234567890-,;!") == .None { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_detect_bytes_tier1() -> u64 {
+    let acc: u64 = 0u64
+    if detect_lang_bytes("There is no reason not to learn Esperanto.") == .Some(.Eng) { acc += 1u64 }
+    if detect_lang_bytes("Além de tudo que foi dito, encontramos boas soluções.") == .Some(.Por) { acc += 1u64 }
+    if detect_lang_bytes("Además de todo lo anteriormente dicho, también encontramos...") == .Some(.Spa) { acc += 1u64 }
+    if detect_lang_bytes("Die Ordnung muss für immer in diesem Codebase bleiben.") == .Some(.Deu) { acc += 1u64 }
+    if detect_lang_bytes("İstanbul, Türkiye'nin en büyük ve en güzel şehridir.") == .Some(.Tur) { acc += 1u64 }
+    if detect_lang_bytes("Та нічого, все нормально. А в тебе як?") == .Some(.Ukr) { acc += 1u64 }
+    if detect_lang_bytes("Благодаря Эсперанто вы обрётете друзей по всему миру!") == .Some(.Rus) { acc += 1u64 }
+    if detect_lang_bytes("يولد جميع الناس أحراراً متساوين في الكرامة والحقوق.") == .Some(.Ara) { acc += 1u64 }
+    if detect_lang_bytes("सभी मनुष्यों को गौरव और अधिकारों के मामले में स्वतन्त्रता प्राप्त है।") == .Some(.Hin) { acc += 1u64 }
+    if detect_lang_bytes("כל בני אדם נולדו בני חורין ושווים בערכם ובזכויותיהם.") == .Some(.Heb) { acc += 1u64 }
+    if detect_lang_bytes("日本語の文章は漢字と") == .Some(.Jpn) { acc += 1u64 }
+    if detect_lang_bytes("Όλοι οι άνθρωποι γεννιούνται ελεύθεροι.") == .Some(.Ell) { acc += 1u64 }
+    if detect_bytes("1234567890") == .None { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_detect_bytes_tier2() -> u64 {
+    let text: str = "In computer science, natural language identification is the problem of determining which natural language given content is in. Computational approaches combine character trigram frequency profiles with script and alphabet heuristics for fast and reliable classification without performing a single heap allocation on texts up to one kilobyte."
+    assert text.len() > 256u64 && text.len() <= 1024u64
+    let info: Info = detect_bytes(text) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Eng && info.script == .Latin && info.is_reliable()
+    text.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_detector_filters() -> u64 {
+    let allow: [Lang; 3] = [.Eng, .Por, .Rus]
+    let d1: Detector = Detector.with_allowlist(allow)
+    let deny: [Lang; 7] = [.Jav, .Nld, .Uzb, .Swe, .Nob, .Tgl, .Cym]
+    let d2: Detector = Detector.with_denylist(deny)
+    let d3: Detector = Detector.new().with_method(.Trigram)
+    let d4: Detector = Detector.new().with_method(.Alphabet)
+
+    let acc: u64 = 0u64
+    if d1.detect_lang_bytes("That is not Russian") == .Some(.Eng) { acc += 1u64 }
+    if d2.detect_lang_bytes("I am begging pardon") == .Some(.Eng) { acc += 1u64 }
+    if d3.detect_lang_bytes("Die Ordnung muss für immer bleiben") == .Some(.Deu) { acc += 1u64 }
+    if d4.detect_lang_bytes("Дуже цікаво і чудово") == .Some(.Ukr) { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_code_and_name_parsing() -> u64 {
+    let acc: u64 = 0u64
+    if Lang.from_code_bytes("ENG") == .Some(.Eng) { acc += 1u64 }
+    if Lang.from_code_bytes("por") == .Some(.Por) { acc += 1u64 }
+    if Lang.from_code_bytes("xyz") == .None { acc += 1u64 }
+    if Script.from_name_bytes("  Cyrillic\n") == .Some(.Cyrillic) { acc += 1u64 }
+    if Script.from_name_bytes("LATIN") == .Some(.Latin) { acc += 1u64 }
+    if Method.from_name_bytes(" combined ") == .Some(.Combined) { acc += 1u64 }
+    acc
+}
+
+test "budget_zero_alloc_detect_script_bytes" {
+    assert proof_zero_alloc_detect_script_bytes() == 10u64
+}
+
+test "budget_zero_alloc_detect_bytes_tier1" {
+    assert proof_zero_alloc_detect_bytes_tier1() == 13u64
+}
+
+test "budget_zero_alloc_detect_bytes_tier2" {
+    assert proof_zero_alloc_detect_bytes_tier2() > 256u64
+}
+
+test "budget_zero_alloc_detector_filters" {
+    assert proof_zero_alloc_detector_filters() == 4u64
+}
+
+test "budget_zero_alloc_code_and_name_parsing" {
+    assert proof_zero_alloc_code_and_name_parsing() == 6u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+test "property_lang_id_code_bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let idx: u64 = t.pick(70u64)
+    let .Some(l) = Lang.from_id(idx.to_u8()) else {
+        assert false
+        return
+    }
+    assert l.id().to_u64() == idx
+    let c: str = l.code()
+    assert Lang.from_code(c) == .Some(l)
+    // Flip ASCII case of each letter in the 3-letter ISO code
+    let buf: [u8; 3] = [0u8; 3]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ch: u8 = c.byte(i)
+        buf[i] = if t.pick(2u64) == 0u64 { ch - 0x20u8 } else { ch }
+        i += 1u64
+    }
+    assert Lang.from_code_bytes(buf) == .Some(l)
+}
+
+test "property_script_id_name_bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let idx: u64 = t.pick(25u64)
+    let .Some(s) = Script.from_id(idx.to_u8()) else {
+        assert false
+        return
+    }
+    assert s.id().to_u64() == idx
+    assert Script.from_name(s.name()) == .Some(s)
+    assert s.lang_count() >= 1u64
+    let sub: u64 = t.pick(s.lang_count())
+    assert s.lang_at(sub).is_some()
+}
+
+test "property_detector_bitmask_complement_laws" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let k: u64 = t.pick(8u64)
+    let list: Vec<Lang> = Vec.with_capacity(k)
+    let i: u64 = 0u64
+    while i < k {
+        if Lang.from_id(t.pick(70u64).to_u8()) is .Some(l) {
+            list.push(l)
+        }
+        i += 1u64
+    }
+    let d_allow: Detector = Detector.with_allowlist(list.view_of())
+    let d_deny: Detector = Detector.with_denylist(list.view_of())
+    // Complement law: for every lang, allow(L) == !deny(L)
+    let checked: u64 = 0u64
+    let id: u64 = 0u64
+    while id < 70u64 {
+        if Lang.from_id(id.to_u8()) is .Some(l) {
+            assert d_allow.is_allowed(l) != d_deny.is_allowed(l)
+            checked += 1u64
+        }
+        id += 1u64
+    }
+    assert checked == 70u64
+}
+
+test "property_confidence_bounds_and_monotonicity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a_raw: u64 = t.pick(1001u64)
+    let b_raw: u64 = t.pick(1001u64)
+    let hi: u64 = if a_raw >= b_raw { a_raw } else { b_raw }
+    let lo: u64 = if a_raw >= b_raw { b_raw } else { a_raw }
+    let count: u64 = t.pick(600u64) + 1u64
+    let s1: f64 = hi.to_f64() / 1000.0
+    let s2: f64 = lo.to_f64() / 1000.0
+    let c: f64 = calculate_confidence(s1, s2, count)
+    assert c >= 0.0 && c <= 1.0
+    // Larger count (more evidence) must yield >= confidence for same score ratio
+    let c_more: f64 = calculate_confidence(s1, s2, count + 50u64)
+    assert c_more >= c
+}
+
+test "property_detect_invariants_across_samples" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let samples: [str; 12] = [
+        "There is no reason not to learn Esperanto.",
+        "Além de tudo que foi dito, encontramos novas possibilidades.",
+        "Además de todo lo anteriormente dicho, también encontramos.",
+        "Die Ordnung muss für immer in diesem Codebase bleiben.",
+        "Благодаря Эсперанто вы обрётете друзей по всему миру!",
+        "Та нічого, все нормально. А в тебе як?",
+        "يولد جميع الناس أحراراً متساوين في الكرامة والحقوق.",
+        "सभी मनुष्यों को गौरव और अधिकारों के मामले में स्वतन्त्रता प्राप्त है।",
+        "כל בני אדם נולדו בני חורין ושווים בערכם ובזכויותיהם.",
+        "人人生而自由，在尊严和权利上一律平等。",
+        "한국어는 대한민국의 공용어입니다",
+        "1234567890 !@#",
+    ]
+    let s: str = samples[t.pick(12u64)]
+    let info_opt: Option<Info> = detect(s)
+    let lang_opt: Option<Lang> = detect_lang(s)
+    let script_opt: Option<Script> = detect_script(s)
+    assert info_opt.is_some() == script_opt.is_some()
+    if info_opt is .Some(info) {
+        assert lang_opt == .Some(info.lang)
+        assert script_opt == .Some(info.script)
+        assert info.confidence >= 0.0 && info.confidence <= 1.0
+        assert info.is_reliable() == (info.confidence > RELIABLE_CONFIDENCE_THRESHOLD)
+    } else {
+        assert lang_opt == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Suites (Arbitrary Bytes & Mutated Multilingual UTF-8)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(400u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let mode: u64 = t.pick(4u64)
+        let b: u8 = if mode == 0u64 {
+            t.pick(256u64).to_u8()
+        } else if mode == 1u64 {
+            (0x20u64 + t.pick(95u64)).to_u8()
+        } else if mode == 2u64 {
+            (0xC0u64 + t.pick(32u64)).to_u8()
+        } else {
+            (0x80u64 + t.pick(64u64)).to_u8()
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let sc: Option<Script> = detect_script_bytes(sl)
+    let inf: Option<Info> = detect_bytes(sl)
+    assert sc.is_some() == inf.is_some()
+    if inf is .Some(info) {
+        assert info.confidence >= 0.0 && info.confidence <= 1.0
+        assert sc == .Some(info.script)
+    }
+}
+
+test "fuzz_mutated_multilingual_methods_and_filters" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pool: [str; 8] = [
+        "İstanbul'da hava bugün çok güzel ve güneşli.",
+        "René Descartes est un mathématicien français.",
+        "Привет мир! Это проверка кириллицы и фильтрации.",
+        "日本語のテキストと漢字とカタカナの混在テスト。",
+        "العربية لغة جميلة وغنية بالتاريخ والثقافة.",
+        "हिन्दी भारत की प्रमुख भाषाओं में से एक है।",
+        "עברית היא שפה שמית עתיקה ומודרנית.",
+        "12345 — ??? — 67890",
+    ]
+    let base: str = pool[t.pick(8u64)]
+    let buf: Vec<u8> = std.bytes.of_str(base)
+    if buf.len() > 0u64 {
+        let muts: u64 = t.pick(4u64)
+        let m: u64 = 0u64
+        while m < muts {
+            let pos: u64 = t.pick(buf.len())
+            buf[pos] = t.pick(256u64).to_u8()
+            m += 1u64
+        }
+    }
+    let meth: Method = match t.pick(3u64) {
+        0u64 => .Combined
+        1u64 => .Trigram
+        _ => .Alphabet
+    }
+    let d: Detector = Detector.new().with_method(meth)
+    if t.pick(2u64) == 0u64 {
+        if Lang.from_id(t.pick(70u64).to_u8()) is .Some(l) {
+            d = d.deny_lang(l)
+        }
+    }
+    let res: Option<Info> = d.detect_bytes(buf.view_of())
+    let ok_conf: bool = if res is .Some(info) {
+        info.confidence >= 0.0 && info.confidence <= 1.0
+    } else {
+        true
+    }
+    assert ok_conf
+}

@@ -1,0 +1,904 @@
+/// Core public types for `whatlang`: [[Script]] (all 25 Unicode writing systems),
+/// [[Lang]] (all 70 ISO 639-3 natural languages), [[Method]], [[Info]], and
+/// zero-allocation bitmask [[Detector]].
+///
+/// Full semantic parity with `whatlang 0.18.0` (`greyblake/whatlang-rs`, MIT).
+namespace whatlang
+
+/// Confidence threshold above which [[Info.is_reliable]] returns `true` (`> 0.9`).
+pub const RELIABLE_CONFIDENCE_THRESHOLD: f64 = 0.9
+
+/// Maximum rank distance assigned to a missing trigram in a language profile.
+pub const MAX_TRIGRAM_DISTANCE: u32 = 300u32
+
+/// Maximum total distance across a 300-trigram profile (`300 * 300 = 90_000`).
+pub const MAX_TOTAL_DISTANCE: u32 = 90_000u32
+
+/// Maximum number of most-frequent text trigrams considered (`2 * MAX_TRIGRAM_DISTANCE`).
+pub const TEXT_TRIGRAMS_SIZE: u64 = 600u64
+
+/// Total number of supported ISO 639-3 languages.
+pub const LANG_COUNT: u64 = 70u64
+
+/// Total number of supported Unicode scripts.
+pub const SCRIPT_COUNT: u64 = 25u64
+
+priv const ALL_LANGS_MASK_LO: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const ALL_LANGS_MASK_HI: u64 = 0x3Fu64
+
+// ---------------------------------------------------------------------------
+// Script (25 Unicode writing systems, exact alphabetical order of whatlang 0.18.0)
+// ---------------------------------------------------------------------------
+
+/// Represents a Unicode writing system (Latin, Cyrillic, Arabic, etc.).
+@derive(Copy, Eq, Hash, Show)
+pub enum Script {
+    Arabic
+    Armenian
+    Bengali
+    Cyrillic
+    Devanagari
+    Ethiopic
+    Georgian
+    Greek
+    Gujarati
+    Gurmukhi
+    Hangul
+    Hebrew
+    Hiragana
+    Kannada
+    Katakana
+    Khmer
+    Latin
+    Malayalam
+    Mandarin
+    Myanmar
+    Oriya
+    Sinhala
+    Tamil
+    Telugu
+    Thai
+}
+
+/// All 25 supported [[Script]] values in alphabetical order.
+pub const ALL_SCRIPTS: [Script; 25] = [
+    .Arabic, .Armenian, .Bengali, .Cyrillic, .Devanagari,
+    .Ethiopic, .Georgian, .Greek, .Gujarati, .Gurmukhi,
+    .Hangul, .Hebrew, .Hiragana, .Kannada, .Katakana,
+    .Khmer, .Latin, .Malayalam, .Mandarin, .Myanmar,
+    .Oriya, .Sinhala, .Tamil, .Telugu, .Thai,
+]
+
+/// Returns a copy of all 25 supported [[Script]] values (zero allocations).
+@inline(always)
+pub fn Script.all() -> [Script; 25] {
+    ALL_SCRIPTS
+}
+
+/// Returns the canonical 0..24 numeric identifier matching `whatlang 0.18.0`'s
+/// alphabetical `Script` discriminant order.
+@inline(always)
+pub fn Script.id(s: Script) -> u8 {
+    match s {
+        .Arabic => 0u8
+        .Armenian => 1u8
+        .Bengali => 2u8
+        .Cyrillic => 3u8
+        .Devanagari => 4u8
+        .Ethiopic => 5u8
+        .Georgian => 6u8
+        .Greek => 7u8
+        .Gujarati => 8u8
+        .Gurmukhi => 9u8
+        .Hangul => 10u8
+        .Hebrew => 11u8
+        .Hiragana => 12u8
+        .Kannada => 13u8
+        .Katakana => 14u8
+        .Khmer => 15u8
+        .Latin => 16u8
+        .Malayalam => 17u8
+        .Mandarin => 18u8
+        .Myanmar => 19u8
+        .Oriya => 20u8
+        .Sinhala => 21u8
+        .Tamil => 22u8
+        .Telugu => 23u8
+        .Thai => 24u8
+    }
+}
+
+/// Converts a numeric identifier (`0..24`) back to a [[Script]].
+@inline(always)
+pub fn Script.from_id(id: u8) -> Option<Script> {
+    if id < 25u8 {
+        .Some(ALL_SCRIPTS[id.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical English name of the writing system (e.g. `"Latin"`).
+pub fn Script.name(s: Script) -> str {
+    match s {
+        .Arabic => "Arabic"
+        .Armenian => "Armenian"
+        .Bengali => "Bengali"
+        .Cyrillic => "Cyrillic"
+        .Devanagari => "Devanagari"
+        .Ethiopic => "Ethiopic"
+        .Georgian => "Georgian"
+        .Greek => "Greek"
+        .Gujarati => "Gujarati"
+        .Gurmukhi => "Gurmukhi"
+        .Hangul => "Hangul"
+        .Hebrew => "Hebrew"
+        .Hiragana => "Hiragana"
+        .Kannada => "Kannada"
+        .Katakana => "Katakana"
+        .Khmer => "Khmer"
+        .Latin => "Latin"
+        .Malayalam => "Malayalam"
+        .Mandarin => "Mandarin"
+        .Myanmar => "Myanmar"
+        .Oriya => "Oriya"
+        .Sinhala => "Sinhala"
+        .Tamil => "Tamil"
+        .Telugu => "Telugu"
+        .Thai => "Thai"
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive equality against a lowercase literal.
+@inline(always)
+priv fn eq_ascii_lower(b: [u8], start: u64, end: u64, lower_lit: [u8]) -> bool {
+    let n: u64 = end - start
+    if n != lower_lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[start + i]
+        let lo: u8 = if ch >= 0x41u8 && ch <= 0x5Au8 { ch + 0x20u8 } else { ch }
+        if lo != lower_lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Parses a [[Script]] from UTF-8 bytes case-insensitively with leading/trailing
+/// ASCII whitespace trimmed (zero allocations).
+pub fn Script.from_name_bytes(b: [u8]) -> Option<Script> {
+    let start: u64 = 0u64
+    let end: u64 = b.len()
+    while start < end && is_ascii_ws(b[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    let len: u64 = end - start
+    if len < 4u64 || len > 10u64 {
+        return .None
+    }
+    let c0: u8 = b[start] | 0x20u8
+    match c0 {
+        0x61u8 => {
+            if eq_ascii_lower(b, start, end, "arabic") { return .Some(.Arabic) }
+            if eq_ascii_lower(b, start, end, "armenian") { return .Some(.Armenian) }
+            .None
+        }
+        0x62u8 => if eq_ascii_lower(b, start, end, "bengali") { .Some(.Bengali) } else { .None }
+        0x63u8 => if eq_ascii_lower(b, start, end, "cyrillic") { .Some(.Cyrillic) } else { .None }
+        0x64u8 => if eq_ascii_lower(b, start, end, "devanagari") { .Some(.Devanagari) } else { .None }
+        0x65u8 => if eq_ascii_lower(b, start, end, "ethiopic") { .Some(.Ethiopic) } else { .None }
+        0x67u8 => {
+            if eq_ascii_lower(b, start, end, "georgian") { return .Some(.Georgian) }
+            if eq_ascii_lower(b, start, end, "greek") { return .Some(.Greek) }
+            if eq_ascii_lower(b, start, end, "gujarati") { return .Some(.Gujarati) }
+            if eq_ascii_lower(b, start, end, "gurmukhi") { return .Some(.Gurmukhi) }
+            .None
+        }
+        0x68u8 => {
+            if eq_ascii_lower(b, start, end, "hangul") { return .Some(.Hangul) }
+            if eq_ascii_lower(b, start, end, "hebrew") { return .Some(.Hebrew) }
+            if eq_ascii_lower(b, start, end, "hiragana") { return .Some(.Hiragana) }
+            .None
+        }
+        0x6Bu8 => {
+            if eq_ascii_lower(b, start, end, "kannada") { return .Some(.Kannada) }
+            if eq_ascii_lower(b, start, end, "katakana") { return .Some(.Katakana) }
+            if eq_ascii_lower(b, start, end, "khmer") { return .Some(.Khmer) }
+            .None
+        }
+        0x6Cu8 => if eq_ascii_lower(b, start, end, "latin") { .Some(.Latin) } else { .None }
+        0x6Du8 => {
+            if eq_ascii_lower(b, start, end, "malayalam") { return .Some(.Malayalam) }
+            if eq_ascii_lower(b, start, end, "mandarin") { return .Some(.Mandarin) }
+            if eq_ascii_lower(b, start, end, "myanmar") { return .Some(.Myanmar) }
+            .None
+        }
+        0x6Fu8 => if eq_ascii_lower(b, start, end, "oriya") { .Some(.Oriya) } else { .None }
+        0x73u8 => if eq_ascii_lower(b, start, end, "sinhala") { .Some(.Sinhala) } else { .None }
+        0x74u8 => {
+            if eq_ascii_lower(b, start, end, "tamil") { return .Some(.Tamil) }
+            if eq_ascii_lower(b, start, end, "telugu") { return .Some(.Telugu) }
+            if eq_ascii_lower(b, start, end, "thai") { return .Some(.Thai) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Parses a [[Script]] from a string slice case-insensitively.
+@inline(always)
+pub fn Script.from_name(s: str) -> Option<Script> {
+    Script.from_name_bytes(s)
+}
+
+// ---------------------------------------------------------------------------
+// Lang (70 ISO 639-3 languages, exact order of whatlang 0.18.0)
+// ---------------------------------------------------------------------------
+
+/// Represents a natural language following the ISO 639-3 standard.
+@derive(Copy, Eq, Hash, Show)
+pub enum Lang {
+    Epo // 0: Esperanto
+    Eng // 1: English
+    Rus // 2: Russian
+    Cmn // 3: Mandarin
+    Spa // 4: Spanish
+    Por // 5: Portuguese
+    Ita // 6: Italian
+    Ben // 7: Bengali
+    Fra // 8: French
+    Deu // 9: German
+    Ukr // 10: Ukrainian
+    Kat // 11: Georgian
+    Ara // 12: Arabic
+    Hin // 13: Hindi
+    Jpn // 14: Japanese
+    Heb // 15: Hebrew
+    Yid // 16: Yiddish
+    Pol // 17: Polish
+    Amh // 18: Amharic
+    Jav // 19: Javanese
+    Kor // 20: Korean
+    Nob // 21: Bokmal
+    Dan // 22: Danish
+    Swe // 23: Swedish
+    Fin // 24: Finnish
+    Tur // 25: Turkish
+    Nld // 26: Dutch
+    Hun // 27: Hungarian
+    Ces // 28: Czech
+    Ell // 29: Greek
+    Bul // 30: Bulgarian
+    Bel // 31: Belarusian
+    Mar // 32: Marathi
+    Kan // 33: Kannada
+    Ron // 34: Romanian
+    Slv // 35: Slovene
+    Hrv // 36: Croatian
+    Srp // 37: Serbian
+    Mkd // 38: Macedonian
+    Lit // 39: Lithuanian
+    Lav // 40: Latvian
+    Est // 41: Estonian
+    Tam // 42: Tamil
+    Vie // 43: Vietnamese
+    Urd // 44: Urdu
+    Tha // 45: Thai
+    Guj // 46: Gujarati
+    Uzb // 47: Uzbek
+    Pan // 48: Punjabi
+    Aze // 49: Azerbaijani
+    Ind // 50: Indonesian
+    Tel // 51: Telugu
+    Pes // 52: Persian
+    Mal // 53: Malayalam
+    Ori // 54: Oriya
+    Mya // 55: Burmese
+    Nep // 56: Nepali
+    Sin // 57: Sinhalese
+    Khm // 58: Khmer
+    Tuk // 59: Turkmen
+    Aka // 60: Akan
+    Zul // 61: Zulu
+    Sna // 62: Shona
+    Afr // 63: Afrikaans
+    Lat // 64: Latin
+    Slk // 65: Slovak
+    Cat // 66: Catalan
+    Tgl // 67: Tagalog
+    Hye // 68: Armenian
+    Cym // 69: Welsh
+}
+
+/// All 70 supported [[Lang]] values in canonical `whatlang 0.18.0` order.
+pub const ALL_LANGS: [Lang; 70] = [
+    .Epo, .Eng, .Rus, .Cmn, .Spa, .Por, .Ita, .Ben, .Fra, .Deu,
+    .Ukr, .Kat, .Ara, .Hin, .Jpn, .Heb, .Yid, .Pol, .Amh, .Jav,
+    .Kor, .Nob, .Dan, .Swe, .Fin, .Tur, .Nld, .Hun, .Ces, .Ell,
+    .Bul, .Bel, .Mar, .Kan, .Ron, .Slv, .Hrv, .Srp, .Mkd, .Lit,
+    .Lav, .Est, .Tam, .Vie, .Urd, .Tha, .Guj, .Uzb, .Pan, .Aze,
+    .Ind, .Tel, .Pes, .Mal, .Ori, .Mya, .Nep, .Sin, .Khm, .Tuk,
+    .Aka, .Zul, .Sna, .Afr, .Lat, .Slk, .Cat, .Tgl, .Hye, .Cym,
+]
+
+priv const SCRIPT_LATIN_LANGS: [Lang; 37] = [
+    .Spa, .Eng, .Por, .Ind, .Fra, .Deu, .Jav, .Vie, .Ita, .Tur,
+    .Pol, .Ron, .Hrv, .Nld, .Uzb, .Hun, .Aze, .Ces, .Zul, .Swe,
+    .Aka, .Sna, .Afr, .Fin, .Slk, .Tgl, .Tuk, .Dan, .Nob, .Cat,
+    .Lit, .Slv, .Epo, .Lav, .Est, .Lat, .Cym,
+]
+priv const SCRIPT_CYRILLIC_LANGS: [Lang; 6] = [.Rus, .Ukr, .Srp, .Bel, .Bul, .Mkd]
+priv const SCRIPT_ARABIC_LANGS: [Lang; 3] = [.Ara, .Urd, .Pes]
+priv const SCRIPT_DEVANAGARI_LANGS: [Lang; 3] = [.Hin, .Mar, .Nep]
+priv const SCRIPT_HEBREW_LANGS: [Lang; 2] = [.Heb, .Yid]
+
+/// Returns the number of languages belonging to writing system `s` (zero allocations).
+@inline(always)
+pub fn Script.lang_count(s: Script) -> u64 {
+    match s {
+        .Latin => 37u64
+        .Cyrillic => 6u64
+        .Arabic | .Devanagari => 3u64
+        .Hebrew => 2u64
+        _ => 1u64
+    }
+}
+
+/// Returns the `idx`-th language belonging to writing system `s`, or `.None` if out of bounds
+/// (zero allocations).
+@inline(always)
+pub fn Script.lang_at(s: Script, idx: u64) -> Option<Lang> {
+    match s {
+        .Latin => if idx < 37u64 { .Some(SCRIPT_LATIN_LANGS[idx]) } else { .None }
+        .Cyrillic => if idx < 6u64 { .Some(SCRIPT_CYRILLIC_LANGS[idx]) } else { .None }
+        .Arabic => if idx < 3u64 { .Some(SCRIPT_ARABIC_LANGS[idx]) } else { .None }
+        .Devanagari => if idx < 3u64 { .Some(SCRIPT_DEVANAGARI_LANGS[idx]) } else { .None }
+        .Hebrew => if idx < 2u64 { .Some(SCRIPT_HEBREW_LANGS[idx]) } else { .None }
+        .Mandarin => if idx == 0u64 { .Some(.Cmn) } else { .None }
+        .Bengali => if idx == 0u64 { .Some(.Ben) } else { .None }
+        .Hangul => if idx == 0u64 { .Some(.Kor) } else { .None }
+        .Georgian => if idx == 0u64 { .Some(.Kat) } else { .None }
+        .Greek => if idx == 0u64 { .Some(.Ell) } else { .None }
+        .Kannada => if idx == 0u64 { .Some(.Kan) } else { .None }
+        .Tamil => if idx == 0u64 { .Some(.Tam) } else { .None }
+        .Thai => if idx == 0u64 { .Some(.Tha) } else { .None }
+        .Gujarati => if idx == 0u64 { .Some(.Guj) } else { .None }
+        .Gurmukhi => if idx == 0u64 { .Some(.Pan) } else { .None }
+        .Telugu => if idx == 0u64 { .Some(.Tel) } else { .None }
+        .Malayalam => if idx == 0u64 { .Some(.Mal) } else { .None }
+        .Oriya => if idx == 0u64 { .Some(.Ori) } else { .None }
+        .Myanmar => if idx == 0u64 { .Some(.Mya) } else { .None }
+        .Sinhala => if idx == 0u64 { .Some(.Sin) } else { .None }
+        .Khmer => if idx == 0u64 { .Some(.Khm) } else { .None }
+        .Ethiopic => if idx == 0u64 { .Some(.Amh) } else { .None }
+        .Armenian => if idx == 0u64 { .Some(.Hye) } else { .None }
+        .Katakana | .Hiragana => if idx == 0u64 { .Some(.Jpn) } else { .None }
+    }
+}
+
+/// Returns a `Vec<Lang>` of all languages belonging to writing system `s`.
+pub fn Script.langs(s: Script) -> Vec<Lang> {
+    let n: u64 = s.lang_count()
+    let out: Vec<Lang> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if s.lang_at(i) is .Some(l) {
+            out.push(l)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a copy of all 70 supported [[Lang]] values (zero allocations).
+@inline(always)
+pub fn Lang.all() -> [Lang; 70] {
+    ALL_LANGS
+}
+
+/// Returns the canonical `0..69` identifier matching `whatlang 0.18.0`'s `Lang` discriminant.
+pub fn Lang.id(l: Lang) -> u8 {
+    match l {
+        .Epo => 0u8, .Eng => 1u8, .Rus => 2u8, .Cmn => 3u8, .Spa => 4u8
+        .Por => 5u8, .Ita => 6u8, .Ben => 7u8, .Fra => 8u8, .Deu => 9u8
+        .Ukr => 10u8, .Kat => 11u8, .Ara => 12u8, .Hin => 13u8, .Jpn => 14u8
+        .Heb => 15u8, .Yid => 16u8, .Pol => 17u8, .Amh => 18u8, .Jav => 19u8
+        .Kor => 20u8, .Nob => 21u8, .Dan => 22u8, .Swe => 23u8, .Fin => 24u8
+        .Tur => 25u8, .Nld => 26u8, .Hun => 27u8, .Ces => 28u8, .Ell => 29u8
+        .Bul => 30u8, .Bel => 31u8, .Mar => 32u8, .Kan => 33u8, .Ron => 34u8
+        .Slv => 35u8, .Hrv => 36u8, .Srp => 37u8, .Mkd => 38u8, .Lit => 39u8
+        .Lav => 40u8, .Est => 41u8, .Tam => 42u8, .Vie => 43u8, .Urd => 44u8
+        .Tha => 45u8, .Guj => 46u8, .Uzb => 47u8, .Pan => 48u8, .Aze => 49u8
+        .Ind => 50u8, .Tel => 51u8, .Pes => 52u8, .Mal => 53u8, .Ori => 54u8
+        .Mya => 55u8, .Nep => 56u8, .Sin => 57u8, .Khm => 58u8, .Tuk => 59u8
+        .Aka => 60u8, .Zul => 61u8, .Sna => 62u8, .Afr => 63u8, .Lat => 64u8
+        .Slk => 65u8, .Cat => 66u8, .Tgl => 67u8, .Hye => 68u8, .Cym => 69u8
+    }
+}
+
+/// Converts a numeric identifier (`0..69`) back to a [[Lang]].
+@inline(always)
+pub fn Lang.from_id(id: u8) -> Option<Lang> {
+    if id < 70u8 {
+        .Some(ALL_LANGS[id.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns the 3-letter ISO 639-3 lowercase code of `l` (e.g. `"eng"`, `"por"`).
+pub fn Lang.code(l: Lang) -> str {
+    match l {
+        .Epo => "epo", .Eng => "eng", .Rus => "rus", .Cmn => "cmn", .Spa => "spa"
+        .Por => "por", .Ita => "ita", .Ben => "ben", .Fra => "fra", .Deu => "deu"
+        .Ukr => "ukr", .Kat => "kat", .Ara => "ara", .Hin => "hin", .Jpn => "jpn"
+        .Heb => "heb", .Yid => "yid", .Pol => "pol", .Amh => "amh", .Jav => "jav"
+        .Kor => "kor", .Nob => "nob", .Dan => "dan", .Swe => "swe", .Fin => "fin"
+        .Tur => "tur", .Nld => "nld", .Hun => "hun", .Ces => "ces", .Ell => "ell"
+        .Bul => "bul", .Bel => "bel", .Mar => "mar", .Kan => "kan", .Ron => "ron"
+        .Slv => "slv", .Hrv => "hrv", .Srp => "srp", .Mkd => "mkd", .Lit => "lit"
+        .Lav => "lav", .Est => "est", .Tam => "tam", .Vie => "vie", .Urd => "urd"
+        .Tha => "tha", .Guj => "guj", .Uzb => "uzb", .Pan => "pan", .Aze => "aze"
+        .Ind => "ind", .Tel => "tel", .Pes => "pes", .Mal => "mal", .Ori => "ori"
+        .Mya => "mya", .Nep => "nep", .Sin => "sin", .Khm => "khm", .Tuk => "tuk"
+        .Aka => "aka", .Zul => "zul", .Sna => "sna", .Afr => "afr", .Lat => "lat"
+        .Slk => "slk", .Cat => "cat", .Tgl => "tgl", .Hye => "hye", .Cym => "cym"
+    }
+}
+
+/// Returns the autonym (native name) of `l` (e.g. `"Português"`, `"Українська"`).
+pub fn Lang.name(l: Lang) -> str {
+    match l {
+        .Epo => "Esperanto"
+        .Eng => "English"
+        .Rus => "Русский"
+        .Cmn => "普通话"
+        .Spa => "Español"
+        .Por => "Português"
+        .Ita => "Italiano"
+        .Ben => "বাংলা"
+        .Fra => "Français"
+        .Deu => "Deutsch"
+        .Ukr => "Українська"
+        .Kat => "ქართული"
+        .Ara => "العربية"
+        .Hin => "हिन्दी"
+        .Jpn => "日本語"
+        .Heb => "עברית"
+        .Yid => "ייִדיש"
+        .Pol => "Polski"
+        .Amh => "አማርኛ"
+        .Jav => "Basa Jawa"
+        .Kor => "한국어"
+        .Nob => "Bokmål"
+        .Dan => "Dansk"
+        .Swe => "Svenska"
+        .Fin => "Suomi"
+        .Tur => "Türkçe"
+        .Nld => "Nederlands"
+        .Hun => "Magyar"
+        .Ces => "Čeština"
+        .Ell => "Ελληνικά"
+        .Bul => "Български"
+        .Bel => "Беларуская"
+        .Mar => "मराठी"
+        .Kan => "ಕನ್ನಡ"
+        .Ron => "Română"
+        .Slv => "Slovenščina"
+        .Hrv => "Hrvatski"
+        .Srp => "Српски"
+        .Mkd => "Македонски"
+        .Lit => "Lietuvių"
+        .Lav => "Latviešu"
+        .Est => "Eesti"
+        .Tam => "தமிழ்"
+        .Vie => "Tiếng Việt"
+        .Urd => "اُردُو"
+        .Tha => "ภาษาไทย"
+        .Guj => "ગુજરાતી"
+        .Uzb => "Oʻzbekcha"
+        .Pan => "ਪੰਜਾਬੀ"
+        .Aze => "Azərbaycanca"
+        .Ind => "Bahasa Indonesia"
+        .Tel => "తెలుగు"
+        .Pes => "فارسی"
+        .Mal => "മലയാളം"
+        .Ori => "ଓଡ଼ିଆ"
+        .Mya => "မြန်မာစာ"
+        .Nep => "नेपाली"
+        .Sin => "සිංහල"
+        .Khm => "ភាសាខ្មែរ"
+        .Tuk => "Türkmençe"
+        .Aka => "Akan"
+        .Zul => "IsiZulu"
+        .Sna => "ChiShona"
+        .Afr => "Afrikaans"
+        .Lat => "Lingua Latina"
+        .Slk => "Slovenčina"
+        .Cat => "Català"
+        .Tgl => "Tagalog"
+        .Hye => "Հայերեն"
+        .Cym => "Cymraeg"
+    }
+}
+
+/// Returns the English name of `l` (e.g. `"German"`, `"Portuguese"`).
+pub fn Lang.eng_name(l: Lang) -> str {
+    match l {
+        .Epo => "Esperanto"
+        .Eng => "English"
+        .Rus => "Russian"
+        .Cmn => "Mandarin"
+        .Spa => "Spanish"
+        .Por => "Portuguese"
+        .Ita => "Italian"
+        .Ben => "Bengali"
+        .Fra => "French"
+        .Deu => "German"
+        .Ukr => "Ukrainian"
+        .Kat => "Georgian"
+        .Ara => "Arabic"
+        .Hin => "Hindi"
+        .Jpn => "Japanese"
+        .Heb => "Hebrew"
+        .Yid => "Yiddish"
+        .Pol => "Polish"
+        .Amh => "Amharic"
+        .Jav => "Javanese"
+        .Kor => "Korean"
+        .Nob => "Bokmal"
+        .Dan => "Danish"
+        .Swe => "Swedish"
+        .Fin => "Finnish"
+        .Tur => "Turkish"
+        .Nld => "Dutch"
+        .Hun => "Hungarian"
+        .Ces => "Czech"
+        .Ell => "Greek"
+        .Bul => "Bulgarian"
+        .Bel => "Belarusian"
+        .Mar => "Marathi"
+        .Kan => "Kannada"
+        .Ron => "Romanian"
+        .Slv => "Slovene"
+        .Hrv => "Croatian"
+        .Srp => "Serbian"
+        .Mkd => "Macedonian"
+        .Lit => "Lithuanian"
+        .Lav => "Latvian"
+        .Est => "Estonian"
+        .Tam => "Tamil"
+        .Vie => "Vietnamese"
+        .Urd => "Urdu"
+        .Tha => "Thai"
+        .Guj => "Gujarati"
+        .Uzb => "Uzbek"
+        .Pan => "Punjabi"
+        .Aze => "Azerbaijani"
+        .Ind => "Indonesian"
+        .Tel => "Telugu"
+        .Pes => "Persian"
+        .Mal => "Malayalam"
+        .Ori => "Oriya"
+        .Mya => "Burmese"
+        .Nep => "Nepali"
+        .Sin => "Sinhalese"
+        .Khm => "Khmer"
+        .Tuk => "Turkmen"
+        .Aka => "Akan"
+        .Zul => "Zulu"
+        .Sna => "Shona"
+        .Afr => "Afrikaans"
+        .Lat => "Latin"
+        .Slk => "Slovak"
+        .Cat => "Catalan"
+        .Tgl => "Tagalog"
+        .Hye => "Armenian"
+        .Cym => "Welsh"
+    }
+}
+
+/// Returns the primary [[Script]] associated with `l` (`Lang.Jpn` returns `Script.Hiragana`).
+pub fn Lang.script(l: Lang) -> Script {
+    match l {
+        .Epo | .Eng | .Spa | .Por | .Ita | .Fra | .Deu | .Pol | .Jav | .Nob
+        | .Dan | .Swe | .Fin | .Tur | .Nld | .Hun | .Ces | .Ron | .Slv | .Hrv
+        | .Lit | .Lav | .Est | .Vie | .Uzb | .Aze | .Ind | .Tuk | .Aka | .Zul
+        | .Sna | .Afr | .Lat | .Slk | .Cat | .Tgl | .Cym => .Latin
+        .Rus | .Ukr | .Bul | .Bel | .Srp | .Mkd => .Cyrillic
+        .Ara | .Urd | .Pes => .Arabic
+        .Hin | .Mar | .Nep => .Devanagari
+        .Heb | .Yid => .Hebrew
+        .Cmn => .Mandarin
+        .Ben => .Bengali
+        .Kat => .Georgian
+        .Jpn => .Hiragana
+        .Amh => .Ethiopic
+        .Kor => .Hangul
+        .Ell => .Greek
+        .Kan => .Kannada
+        .Tam => .Tamil
+        .Tha => .Thai
+        .Guj => .Gujarati
+        .Pan => .Gurmukhi
+        .Tel => .Telugu
+        .Mal => .Malayalam
+        .Ori => .Oriya
+        .Mya => .Myanmar
+        .Sin => .Sinhala
+        .Khm => .Khmer
+        .Hye => .Armenian
+    }
+}
+
+/// Parses an ISO 639-3 3-letter language code from ASCII bytes case-insensitively
+/// with zero heap allocations.
+pub fn Lang.from_code_bytes(code: [u8]) -> Option<Lang> {
+    if code.len() != 3u64 {
+        return .None
+    }
+    let b0: u8 = code[0u64]
+    let b1: u8 = code[1u64]
+    let b2: u8 = code[2u64]
+    let c0: u32 = (if b0 >= 0x41u8 && b0 <= 0x5Au8 { b0 + 0x20u8 } else { b0 }).to_u32()
+    let c1: u32 = (if b1 >= 0x41u8 && b1 <= 0x5Au8 { b1 + 0x20u8 } else { b1 }).to_u32()
+    let c2: u32 = (if b2 >= 0x41u8 && b2 <= 0x5Au8 { b2 + 0x20u8 } else { b2 }).to_u32()
+    let key: u32 = (c0 << 16u32) | (c1 << 8u32) | c2
+    match key {
+        0x65706Fu32 => .Some(.Epo) // "epo"
+        0x656E67u32 => .Some(.Eng) // "eng"
+        0x727573u32 => .Some(.Rus) // "rus"
+        0x636D6Eu32 => .Some(.Cmn) // "cmn"
+        0x737061u32 => .Some(.Spa) // "spa"
+        0x706F72u32 => .Some(.Por) // "por"
+        0x697461u32 => .Some(.Ita) // "ita"
+        0x62656Eu32 => .Some(.Ben) // "ben"
+        0x667261u32 => .Some(.Fra) // "fra"
+        0x646575u32 => .Some(.Deu) // "deu"
+        0x756B72u32 => .Some(.Ukr) // "ukr"
+        0x6B6174u32 => .Some(.Kat) // "kat"
+        0x617261u32 => .Some(.Ara) // "ara"
+        0x68696Eu32 => .Some(.Hin) // "hin"
+        0x6A706Eu32 => .Some(.Jpn) // "jpn"
+        0x686562u32 => .Some(.Heb) // "heb"
+        0x796964u32 => .Some(.Yid) // "yid"
+        0x706F6Cu32 => .Some(.Pol) // "pol"
+        0x616D68u32 => .Some(.Amh) // "amh"
+        0x6A6176u32 => .Some(.Jav) // "jav"
+        0x6B6F72u32 => .Some(.Kor) // "kor"
+        0x6E6F62u32 => .Some(.Nob) // "nob"
+        0x64616Eu32 => .Some(.Dan) // "dan"
+        0x737765u32 => .Some(.Swe) // "swe"
+        0x66696Eu32 => .Some(.Fin) // "fin"
+        0x747572u32 => .Some(.Tur) // "tur"
+        0x6E6C64u32 => .Some(.Nld) // "nld"
+        0x68756Eu32 => .Some(.Hun) // "hun"
+        0x636573u32 => .Some(.Ces) // "ces"
+        0x656C6Cu32 => .Some(.Ell) // "ell"
+        0x62756Cu32 => .Some(.Bul) // "bul"
+        0x62656Cu32 => .Some(.Bel) // "bel"
+        0x6D6172u32 => .Some(.Mar) // "mar"
+        0x6B616Eu32 => .Some(.Kan) // "kan"
+        0x726F6Eu32 => .Some(.Ron) // "ron"
+        0x736C76u32 => .Some(.Slv) // "slv"
+        0x687276u32 => .Some(.Hrv) // "hrv"
+        0x737270u32 => .Some(.Srp) // "srp"
+        0x6D6B64u32 => .Some(.Mkd) // "mkd"
+        0x6C6974u32 => .Some(.Lit) // "lit"
+        0x6C6176u32 => .Some(.Lav) // "lav"
+        0x657374u32 => .Some(.Est) // "est"
+        0x74616Du32 => .Some(.Tam) // "tam"
+        0x766965u32 => .Some(.Vie) // "vie"
+        0x757264u32 => .Some(.Urd) // "urd"
+        0x746861u32 => .Some(.Tha) // "tha"
+        0x67756Au32 => .Some(.Guj) // "guj"
+        0x757A62u32 => .Some(.Uzb) // "uzb"
+        0x70616Eu32 => .Some(.Pan) // "pan"
+        0x617A65u32 => .Some(.Aze) // "aze"
+        0x696E64u32 => .Some(.Ind) // "ind"
+        0x74656Cu32 => .Some(.Tel) // "tel"
+        0x706573u32 => .Some(.Pes) // "pes"
+        0x6D616Cu32 => .Some(.Mal) // "mal"
+        0x6F7269u32 => .Some(.Ori) // "ori"
+        0x6D7961u32 => .Some(.Mya) // "mya"
+        0x6E6570u32 => .Some(.Nep) // "nep"
+        0x73696Eu32 => .Some(.Sin) // "sin"
+        0x6B686Du32 => .Some(.Khm) // "khm"
+        0x74756Bu32 => .Some(.Tuk) // "tuk"
+        0x616B61u32 => .Some(.Aka) // "aka"
+        0x7A756Cu32 => .Some(.Zul) // "zul"
+        0x736E61u32 => .Some(.Sna) // "sna"
+        0x616672u32 => .Some(.Afr) // "afr"
+        0x6C6174u32 => .Some(.Lat) // "lat"
+        0x736C6Bu32 => .Some(.Slk) // "slk"
+        0x636174u32 => .Some(.Cat) // "cat"
+        0x74676Cu32 => .Some(.Tgl) // "tgl"
+        0x687965u32 => .Some(.Hye) // "hye"
+        0x63796Du32 => .Some(.Cym) // "cym"
+        _ => .None
+    }
+}
+
+/// Parses an ISO 639-3 3-letter language code from `str` case-insensitively.
+@inline(always)
+pub fn Lang.from_code(code: str) -> Option<Lang> {
+    Lang.from_code_bytes(code)
+}
+
+// ---------------------------------------------------------------------------
+// Method, Info, and Bitmask Detector
+// ---------------------------------------------------------------------------
+
+/// Language scoring algorithm used for multi-language scripts.
+@derive(Copy, Eq, Hash, Show)
+pub enum Method {
+    /// Weighted combination of alphabet and trigram models (default in `whatlang 0.18.0`).
+    Combined
+    /// Pure trigram profile rank-distance model.
+    Trigram
+    /// Pure per-script character alphabet model.
+    Alphabet
+}
+
+/// Returns the canonical display name of `m`.
+pub fn Method.name(m: Method) -> str {
+    match m {
+        .Combined => "Combined"
+        .Trigram => "Trigram"
+        .Alphabet => "Alphabet"
+    }
+}
+
+/// Parses a [[Method]] from UTF-8 bytes case-insensitively with ASCII whitespace trimmed.
+pub fn Method.from_name_bytes(b: [u8]) -> Option<Method> {
+    let start: u64 = 0u64
+    let end: u64 = b.len()
+    while start < end && is_ascii_ws(b[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    if eq_ascii_lower(b, start, end, "combined") { return .Some(.Combined) }
+    if eq_ascii_lower(b, start, end, "trigram") { return .Some(.Trigram) }
+    if eq_ascii_lower(b, start, end, "alphabet") { return .Some(.Alphabet) }
+    .None
+}
+
+/// Parses a [[Method]] from a string slice case-insensitively.
+@inline(always)
+pub fn Method.from_name(s: str) -> Option<Method> {
+    Method.from_name_bytes(s)
+}
+
+/// Full outcome of language and script detection.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub script: Script
+    pub lang: Lang
+    pub confidence: f64
+}
+
+/// Constructs an [[Info]] value directly.
+@inline(always)
+pub fn Info.new(script: Script, lang: Lang, confidence: f64) -> Info {
+    Info { script, lang, confidence }
+}
+
+/// Returns `true` when `info.confidence > RELIABLE_CONFIDENCE_THRESHOLD` (`0.9`).
+@inline(always)
+pub fn Info.is_reliable(info: Info) -> bool {
+    info.confidence > RELIABLE_CONFIDENCE_THRESHOLD
+}
+
+/// Zero-allocation configurable detector storing language allow/deny filters as
+/// a 70-bit bitmask (`mask_lo` + `mask_hi`).
+@derive(Copy, Eq, Show)
+pub struct Detector {
+    mask_lo: u64
+    mask_hi: u64
+    method: Method
+}
+
+/// Creates a default [[Detector]] allowing all 70 languages with `Method.Combined`.
+@inline(always)
+pub fn Detector.new() -> Detector {
+    Detector {
+        mask_lo: ALL_LANGS_MASK_LO,
+        mask_hi: ALL_LANGS_MASK_HI,
+        method: .Combined,
+    }
+}
+
+/// Creates a [[Detector]] allowing only the languages listed in `allowlist` (zero allocations).
+pub fn Detector.with_allowlist(allowlist: [Lang]) -> Detector {
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = allowlist.len()
+    while i < n {
+        let id: u64 = allowlist[i].id().to_u64()
+        if id < 64u64 {
+            lo = lo | (1u64 << id)
+        } else {
+            hi = hi | (1u64 << (id - 64u64))
+        }
+        i += 1u64
+    }
+    Detector { mask_lo: lo, mask_hi: hi, method: .Combined }
+}
+
+/// Creates a [[Detector]] allowing all languages except those in `denylist` (zero allocations).
+pub fn Detector.with_denylist(denylist: [Lang]) -> Detector {
+    let lo: u64 = ALL_LANGS_MASK_LO
+    let hi: u64 = ALL_LANGS_MASK_HI
+    let i: u64 = 0u64
+    let n: u64 = denylist.len()
+    while i < n {
+        let id: u64 = denylist[i].id().to_u64()
+        if id < 64u64 {
+            lo = lo & ~(1u64 << id)
+        } else {
+            hi = hi & ~(1u64 << (id - 64u64))
+        }
+        i += 1u64
+    }
+    Detector { mask_lo: lo, mask_hi: hi, method: .Combined }
+}
+
+/// Returns a copy of `d` configured to use scoring `method`.
+@inline(always)
+pub fn Detector.with_method(d: Detector, method: Method) -> Detector {
+    Detector { mask_lo: d.mask_lo, mask_hi: d.mask_hi, method }
+}
+
+/// Returns a copy of `d` with `lang` enabled in its filter mask.
+@inline(always)
+pub fn Detector.allow_lang(d: Detector, lang: Lang) -> Detector {
+    let id: u64 = lang.id().to_u64()
+    if id < 64u64 {
+        Detector { mask_lo: d.mask_lo | (1u64 << id), mask_hi: d.mask_hi, method: d.method }
+    } else {
+        Detector { mask_lo: d.mask_lo, mask_hi: d.mask_hi | (1u64 << (id - 64u64)), method: d.method }
+    }
+}
+
+/// Returns a copy of `d` with `lang` disabled in its filter mask.
+@inline(always)
+pub fn Detector.deny_lang(d: Detector, lang: Lang) -> Detector {
+    let id: u64 = lang.id().to_u64()
+    if id < 64u64 {
+        Detector { mask_lo: d.mask_lo & ~(1u64 << id), mask_hi: d.mask_hi, method: d.method }
+    } else {
+        Detector { mask_lo: d.mask_lo, mask_hi: d.mask_hi & ~(1u64 << (id - 64u64)), method: d.method }
+    }
+}
+
+/// Returns `true` if `lang` is permitted by `d`'s allow/deny filter mask.
+@inline(always)
+pub fn Detector.is_allowed(d: Detector, lang: Lang) -> bool {
+    let id: u64 = lang.id().to_u64()
+    if id < 64u64 {
+        ((d.mask_lo >> id) & 1u64) != 0u64
+    } else {
+        ((d.mask_hi >> (id - 64u64)) & 1u64) != 0u64
+    }
+}
+
+/// Returns the active [[Method]] configured on `d`.
+@inline(always)
+pub fn Detector.method(d: Detector) -> Method {
+    d.method
+}

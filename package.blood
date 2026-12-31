@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation natural language and Unicode script detection
+/// library with full semantic parity against `whatlang 0.18.0` (all 70 ISO 639-3
+/// languages, all 25 Unicode scripts, combined alphabet + trigram scoring,
+/// Mandarin/Japanese heuristic, bitmask `Detector` allowlist/denylist,
+/// `Info { script, lang, confidence, is_reliable }`, and zero-allocation
+/// `detect_script_bytes` / `detect_bytes` hot paths).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "whatlang"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

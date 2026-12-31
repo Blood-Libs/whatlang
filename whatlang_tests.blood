@@ -1,0 +1,710 @@
+/// Comprehensive unit, regression, and upstream parity test suite for `whatlang`,
+/// porting tests from `whatlang 0.18.0` across all 25 scripts, major languages,
+/// Detector filters, scoring methods, Mandarin/Japanese heuristics, and Tier 1/2/3 paths.
+namespace whatlang
+
+// ---------------------------------------------------------------------------
+// 1. Lang & Script & Method Metadata Tests
+// ---------------------------------------------------------------------------
+
+test "lang_all_70_roundtrip_and_metadata" {
+    let all: [Lang; 70] = Lang.all()
+    assert all.len() == 70u64
+    let i: u64 = 0u64
+    while i < 70u64 {
+        let l: Lang = all[i]
+        assert l.id().to_u64() == i
+        assert Lang.from_id(i.to_u8()) == .Some(l)
+        let code: str = l.code()
+        assert code.len() == 3u64
+        assert Lang.from_code(code) == .Some(l)
+        assert l.name().len() > 0u64
+        assert l.eng_name().len() > 0u64
+        i += 1u64
+    }
+    assert Lang.from_id(70u8) == .None
+    assert Lang.from_id(255u8) == .None
+}
+
+test "lang_from_code_case_insensitive_and_invalid" {
+    assert Lang.from_code("rus") == .Some(.Rus)
+    assert Lang.from_code("ukr") == .Some(.Ukr)
+    assert Lang.from_code("ENG") == .Some(.Eng)
+    assert Lang.from_code("PoR") == .Some(.Por)
+    assert Lang.from_code("CYM") == .Some(.Cym)
+    assert Lang.from_code("HYE") == .Some(.Hye)
+    assert Lang.from_code("oops") == .None
+    assert Lang.from_code("en") == .None
+    assert Lang.from_code("") == .None
+    assert Lang.from_code("xyz") == .None
+}
+
+test "lang_names_and_codes_upstream_parity" {
+    assert Lang.Spa.code() == "spa"
+    assert Lang.Rus.name() == "Русский"
+    assert Lang.Spa.name() == "Español"
+    assert Lang.Epo.name() == "Esperanto"
+    assert Lang.Ukr.name() == "Українська"
+    assert Lang.Por.name() == "Português"
+    assert Lang.Spa.eng_name() == "Spanish"
+    assert Lang.Epo.eng_name() == "Esperanto"
+    assert Lang.Rus.eng_name() == "Russian"
+    assert Lang.Deu.eng_name() == "German"
+    assert Lang.Nob.eng_name() == "Bokmal"
+    assert Lang.Cym.eng_name() == "Welsh"
+}
+
+test "script_all_25_roundtrip_and_langs_coverage" {
+    let all: [Script; 25] = Script.all()
+    assert all.len() == 25u64
+    let seen_lo: u64 = 0u64
+    let seen_hi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let s: Script = all[i]
+        assert s.id().to_u64() == i
+        assert Script.from_id(i.to_u8()) == .Some(s)
+        assert Script.from_name(s.name()) == .Some(s)
+        let ls: Vec<Lang> = s.langs()
+        assert ls.len() == s.lang_count()
+        let j: u64 = 0u64
+        while j < ls.len() {
+            let l: Lang = ls[j]
+            assert s.lang_at(j) == .Some(l)
+            let lid: u64 = l.id().to_u64()
+            if lid < 64u64 {
+                seen_lo = seen_lo | (1u64 << lid)
+            } else {
+                seen_hi = seen_hi | (1u64 << (lid - 64u64))
+            }
+            j += 1u64
+        }
+        assert s.lang_at(ls.len()) == .None
+        i += 1u64
+    }
+    // Every one of the 70 languages belongs to at least one script
+    assert seen_lo == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert seen_hi == 0x3Fu64
+    assert Script.from_id(25u8) == .None
+}
+
+test "script_from_name_case_whitespace_and_invalid" {
+    assert Script.from_name("Latin") == .Some(.Latin)
+    assert Script.from_name("LATIN") == .Some(.Latin)
+    assert Script.from_name("  cyrillic\t\n") == .Some(.Cyrillic)
+    assert Script.from_name("Devanagari") == .Some(.Devanagari)
+    assert Script.from_name("armenian") == .Some(.Armenian)
+    assert Script.from_name("gurmukhi") == .Some(.Gurmukhi)
+    assert Script.from_name("foobar") == .None
+    assert Script.from_name("") == .None
+    assert Script.from_name("   ") == .None
+    assert Script.Hebrew.langs().len() == 2u64
+    assert Script.Hebrew.lang_at(0u64) == .Some(.Heb)
+    assert Script.Hebrew.lang_at(1u64) == .Some(.Yid)
+}
+
+test "method_from_name_and_info_is_reliable" {
+    assert Method.from_name("combined") == .Some(.Combined)
+    assert Method.from_name("TRIGRAM") == .Some(.Trigram)
+    assert Method.from_name("  Alphabet ") == .Some(.Alphabet)
+    assert Method.from_name("foobar") == .None
+    assert Method.Combined.name() == "Combined"
+    assert Method.Trigram.name() == "Trigram"
+    assert Method.Alphabet.name() == "Alphabet"
+
+    assert !Info.new(.Greek, .Ell, 0.0).is_reliable()
+    assert !Info.new(.Greek, .Ell, 0.9).is_reliable()
+    assert Info.new(.Greek, .Ell, 0.9001).is_reliable()
+    assert Info.new(.Greek, .Ell, 1.0).is_reliable()
+}
+
+test "lang_script_mapping_consistency" {
+    let all: [Lang; 70] = Lang.all()
+    let i: u64 = 0u64
+    while i < 70u64 {
+        let l: Lang = all[i]
+        let s: Script = l.script()
+        let found: bool = false
+        let k: u64 = 0u64
+        let n: u64 = s.lang_count()
+        while k < n {
+            if s.lang_at(k) == .Some(l) {
+                found = true
+            }
+            k += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Character Predicates & Stop Chars (Upstream chars.rs & utils.rs)
+// ---------------------------------------------------------------------------
+
+test "is_stop_char_upstream_parity" {
+    assert is_stop_char(0x20u32) // ' '
+    assert is_stop_char(0x2Cu32) // ','
+    assert is_stop_char(0x2Du32) // '-'
+    assert is_stop_char(0x30u32) // '0'
+    assert is_stop_char(0x39u32) // '9'
+    assert is_stop_char(0x40u32) // '@'
+    assert is_stop_char(0x5Bu32) // '['
+    assert is_stop_char(0x60u32) // '`'
+    assert is_stop_char(0x7Bu32) // '{'
+    assert is_stop_char(0x7Eu32) // '~'
+
+    assert !is_stop_char(0x61u32) // 'a'
+    assert !is_stop_char(0x7Au32) // 'z'
+    assert !is_stop_char(0x41u32) // 'A'
+    assert !is_stop_char(0x5Au32) // 'Z'
+    assert !is_stop_char(0x7Fu32) // DEL
+    assert !is_stop_char(0x044Fu32) // 'я'
+    assert !is_stop_char(0x0410u32) // 'А'
+}
+
+test "char_script_predicates_upstream_parity" {
+    assert is_latin_char(0x7Au32) && is_latin_char(0x41u32) && is_latin_char(0x010Du32) && !is_latin_char(0x0436u32)
+    assert is_cyrillic_char(0x0430u32) && is_cyrillic_char(0x042Fu32) && is_cyrillic_char(0x0490u32) && is_cyrillic_char(0x0457u32) && is_cyrillic_char(0xA654u32) && !is_cyrillic_char(0x4Cu32)
+    assert is_ethiopic_char(0x135Au32) && is_ethiopic_char(0x1380u32) && !is_ethiopic_char(0x4Cu32)
+    assert is_georgian_char(0x10E0u32) && !is_georgian_char(0x0436u32)
+    assert is_bengali_char(0x0987u32) && !is_bengali_char(0x7Au32)
+    assert is_katakana_char(0x30ABu32) && !is_katakana_char(0x66u32)
+    assert is_hiragana_char(0x3072u32) && !is_hiragana_char(0x61u32)
+    assert is_hangul_char(0x1101u32) && !is_hangul_char(0x74u32)
+    assert is_greek_char(0x03C6u32) && !is_greek_char(0x0444u32)
+    assert is_kannada_char(0x0CA1u32) && !is_kannada_char(0x53u32)
+    assert is_tamil_char(0x0B90u32) && !is_tamil_char(0x0416u32)
+    assert is_thai_char(0x0E01u32) && is_thai_char(0x0E5Bu32) && !is_thai_char(0x0416u32)
+    assert is_gujarati_char(0x0A81u32) && is_gujarati_char(0x0AF1u32) && !is_gujarati_char(0x0416u32)
+    assert is_gurmukhi_char(0x0A01u32) && is_gurmukhi_char(0x0A74u32) && !is_gurmukhi_char(0x0416u32)
+    assert is_telugu_char(0x0C01u32) && is_telugu_char(0x0C7Fu32) && !is_telugu_char(0x0416u32)
+    assert is_oriya_char(0x0B10u32) && is_oriya_char(0x0B77u32) && !is_oriya_char(0x0C7Fu32)
+    assert is_armenian_char(0x0561u32) && is_armenian_char(0x0531u32) && is_armenian_char(0x0587u32) && !is_armenian_char(0x10E0u32)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Script Detection (All 25 Scripts + Mixed + Empty/Punctuation)
+// ---------------------------------------------------------------------------
+
+test "detect_script_empty_punct_digits_emoji" {
+    assert detect_script("") == .None
+    assert detect_script("   \t\n\r  ") == .None
+    assert detect_script("1234567890-,;!@#$%^&*()_+") == .None
+    assert detect_script("😀🎉🚀🔥✨") == .None
+}
+
+test "detect_script_primary_and_mixed" {
+    assert detect_script("Hello!") == .Some(.Latin)
+    assert detect_script("Привет всем!") == .Some(.Cyrillic)
+    assert detect_script("ქართული ენა მსოფლიო ") == .Some(.Georgian)
+    assert detect_script("県見夜上温国阪題富販") == .Some(.Mandarin)
+    assert detect_script(" ككل حوالي 1.6، ومعظم الناس ") == .Some(.Arabic)
+    assert detect_script("हिमालयी वन चिड़िया (जूथेरा सालिमअली) चिड़िया की एक प्रजाति है") == .Some(.Devanagari)
+    assert detect_script("היסטוריה והתפתחות של האלפבית העברי") == .Some(.Hebrew)
+    assert detect_script("የኢትዮጵያ ፌዴራላዊ ዴሞክራሲያዊሪፐብሊክ") == .Some(.Ethiopic)
+    assert detect_script("Привет! Текст на русском with some English.") == .Some(.Cyrillic)
+    assert detect_script("Russian word любовь means love.") == .Some(.Latin)
+}
+
+test "detect_script_remaining_indic_cjk_european" {
+    assert detect_script("Ελληνική γλώσσα και φιλοσοφία") == .Some(.Greek)
+    assert detect_script("বাংলা ভাষা পৃথিবীর অন্যতম মধুর ভাষা") == .Some(.Bengali)
+    assert detect_script("한국어는 대한민국의 공용어입니다") == .Some(.Hangul)
+    assert detect_script("ひらがなだけでかいたぶんしょうです") == .Some(.Hiragana)
+    assert detect_script("カタカナダケデカイタテキストデス") == .Some(.Katakana)
+    assert detect_script("ಕನ್ನಡ ಭಾಷೆ ಕರ್ನಾಟಕದ ಅಧಿಕೃತ ಭಾಷೆಯಾಗಿದೆ") == .Some(.Kannada)
+    assert detect_script("தமிழ் மொழி உலகின் தொன்மையான மொழிகளில் ஒன்று") == .Some(.Tamil)
+    assert detect_script("ภาษาไทยเป็นภาษาราชการของประเทศไทย") == .Some(.Thai)
+    assert detect_script("ગુજરાતી ભારતની એક મુખ્ય ભાષા છે") == .Some(.Gujarati)
+    assert detect_script("ਪੰਜਾਬੀ ਭਾਸ਼ਾ ਪੰਜਾਬ ਦੀ ਮੁੱਖ ਭਾਸ਼ਾ ਹੈ") == .Some(.Gurmukhi)
+    assert detect_script("తెలుగు భాష ఆంధ్రప్రదేశ్ అధికార భాష") == .Some(.Telugu)
+    assert detect_script("മലയാളം കേരളത്തിന്റെ ഔദ്യോഗിക ഭാഷയാണ്") == .Some(.Malayalam)
+    assert detect_script("ଓଡ଼ିଆ ଭାଷା ଓଡ଼ିଶାର ସରକାରୀ ଭାଷା") == .Some(.Oriya)
+    assert detect_script("မြန်မာဘာသာစကားသည် မြန်မာနိုင်ငံ၏ ရုံးသုံးဘာသာစကားဖြစ်သည်") == .Some(.Myanmar)
+    assert detect_script("සිංහල භාෂාව ශ්‍රී ලංකාවේ ප්‍රධාන භාෂාවයි") == .Some(.Sinhala)
+    assert detect_script("ភាសាខ្មែរគឺជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា") == .Some(.Khmer)
+    assert detect_script("Հայերենը հնդեվրոպական լեզվաընտանիքի լեզու է") == .Some(.Armenian)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Language Detection: Major Latin Languages
+// ---------------------------------------------------------------------------
+
+test "detect_english" {
+    let info: Info = detect("There is no reason not to learn Esperanto. It is simple, logical, and fun to speak.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Eng
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_portuguese" {
+    let info: Info = detect("Além de tudo o que foi dito anteriormente, também encontramos novas possibilidades para melhorar o desempenho do sistema.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Por
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_spanish" {
+    let info: Info = detect("Además de todo lo anteriormente dicho, también encontramos...") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Spa
+    assert info.script == .Latin
+    // Exact upstream confidence parity (~0.6308699184501596 -> unreliable on short snippet)
+    let diff: f64 = info.confidence - 0.6308699184501596
+    assert diff > -1e-12 && diff < 1e-12
+    assert !info.is_reliable()
+
+    // Longer Spanish text is reliable (confidence == 1.0)
+    let long_spa: Info = detect("Todos los seres humanos nacen libres e iguales en dignidad y derechos y, dotados como están de razón y conciencia, deben comportarse fraternalmente los unos con los otros.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert long_spa.lang == .Spa && long_spa.script == .Latin && long_spa.is_reliable()
+}
+
+test "detect_french" {
+    let info: Info = detect("René Descartes est un mathématicien, physicien et philosophe français, né le 31 mars 1596 à La Haye-en-Touraine.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Fra
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_german" {
+    let info: Info = detect("Die Ordnung muss für immer in diesem Codebase bleiben, weil klare Struktur alle Entwickler unterstützt.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Deu
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_italian" {
+    let info: Info = detect("Nel mezzo del cammin di nostra vita mi ritrovai per una selva oscura, ché la diritta via era smarrita.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Ita
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_esperanto" {
+    let text: str = "Ĉiuj redaktantoj de Esperanta Vikipedio estas volontuloj. Ili partoprenas en la kunlaborema komunumo, sen estro, kie la anoj kunordigas siajn strebojn kadre de temaj projektoj kaj pluraj diskutejoj."
+    let info: Info = detect(text) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Epo
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_dutch" {
+    let info: Info = detect("De geschiedenis van Nederland omvat het verleden van het grondgebied van het huidige Nederland en zijn bewoners.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Nld
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_polish" {
+    let info: Info = detect("Wszystkie istoty ludzkie rodzą się wolne i równe pod względem swej godności i swych praw.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Pol
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_turkish_with_dotted_capital_i" {
+    // Tests special Unicode lowercase U+0130 ('İ' -> 'i' + U+0307) in Turkish!
+    let info: Info = detect("İstanbul, Türkiye'nin en kalabalık şehri ve kültürel, ekonomik ve finansal merkezidir.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Tur
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_vietnamese" {
+    let info: Info = detect("Tất cả mọi người sinh ra đều được tự do và bình đẳng về nhân phẩm và quyền lợi.") ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Vie
+    assert info.script == .Latin
+    assert info.is_reliable()
+}
+
+test "detect_nordic_swe_fin_dan_nob" {
+    assert detect_lang("Alla människor är födda fria och lika i värde och rättigheter. De har utrustats med förnuft och samvete.") == .Some(.Swe)
+    assert detect_lang("Kaikki ihmiset syntyvät vapaina ja tasavertaisina arvoltaan ja oikeuksiltaan. Heille on annettu järki ja omatunto.") == .Some(.Fin)
+    assert detect_lang("Alle mennesker er født frie og lige i værdighed og rettigheder. De er udstyret med fornuft og samvittighed.") == .Some(.Dan)
+    assert detect_lang("Alle mennesker er født frie og med samme menneskeverd og menneskerettigheter. De er utstyrt med fornuft og samvittighet.") == .Some(.Nob)
+}
+
+test "detect_central_eastern_latin_ces_slk_hun_ron_hrv_slv" {
+    assert detect_lang("Všichni lidé rodí se svobodní a sobě rovní co do důstojnosti a práv. Jsou nadáni rozumem a svědomím.") == .Some(.Ces)
+    assert detect_lang("Všetci ľudia sa rodia slobodní a sebe rovní, čo sa týka ich dôstojnosti a práv. Sú obdarení rozumom a svedomím.") == .Some(.Slk)
+    assert detect_lang("Minden emberi lény szabadon születik és egyenlő méltósága és joga van. Az emberek, ésszel és lelkiismerettel bírván.") == .Some(.Hun)
+    assert detect_lang("Toate ființele umane se nasc libere și egale în demnitate și în drepturi. Ele sunt înzestrate cu rațiune și conștiință.") == .Some(.Ron)
+    assert detect_lang("Sva ljudska bića rađaju se slobodna i jednaka u dostojanstvu i pravima. Ona su obdarena razumom i sviješću.") == .Some(.Hrv)
+    assert detect_lang("Vsi ljudje se rodijo svobodni in imajo enako dostojanstvo in enake pravice. Obdarjeni so z razumom in vestjo.") == .Some(.Slv)
+}
+
+test "detect_baltic_catalan_indonesian_tagalog_welsh_afrikaans" {
+    assert detect_lang("Visi žmonės gimsta laisvi ir lygūs savo orumu ir teisėmis. Jiems suteiktas protas ir sąžinė.") == .Some(.Lit)
+    assert detect_lang("Visi cilvēki piedzimst brīvi un vienlīdzīgi savā pašcieņā un tiesībās. Viņi ir apveltīti ar saprātu un sirdsapziņu.") == .Some(.Lav)
+    assert detect_lang("Kõik inimesed sünnivad vabadena ja võrdsetena oma väärikuselt ja õigustelt. Neile on antud mõistus ja südametunnistus.") == .Some(.Est)
+    assert detect_lang("Tots els éssers humans neixen lliures i iguals en dignitat i en drets. Són dotats de raó i de consciència.") == .Some(.Cat)
+    assert detect_lang("Semua orang dilahirkan merdeka dan mempunyai martabat dan hak-hak yang sama. Mereka dikaruniai akal dan hati nurani.") == .Some(.Ind)
+    assert detect_lang("Ang lahat ng tao'y isinilang na malaya at pantay-pantay sa karangalan at mga karapatan. Sila'y pinagkalooban ng katwiran at budhi.") == .Some(.Tgl)
+    assert detect_lang("Genir pawb yn rhydd ac yn gydradd â'i gilydd mewn urddas a hawliau. Fe'u cynysgaeddir â rheswm a chydwybod.") == .Some(.Cym)
+    assert detect_lang("Alle menslike wesens word vry, met gelyke waardigheid en regte, gebore. Hulle het rede en gewete.") == .Some(.Afr)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Language Detection: Cyrillic, Arabic, Devanagari, Hebrew
+// ---------------------------------------------------------------------------
+
+test "detect_cyrillic_languages" {
+    let rus: Info = detect("Благодаря Эсперанто вы обрётете друзей по всему миру и откроете для себя новые культуры!") ?? Info.new(.Latin, .Eng, 0.0)
+    assert rus.lang == .Rus && rus.script == .Cyrillic && rus.is_reliable()
+
+    let ukr: Info = detect("Та нічого, все нормально. А в тебе як?") ?? Info.new(.Latin, .Eng, 0.0)
+    assert ukr.lang == .Ukr && ukr.script == .Cyrillic
+
+    assert detect_lang("Всички хора се раждат свободни и равни по достойнство и права. Те са надарени с разум и съвест.") == .Some(.Bul)
+    assert detect_lang("Усе людзі нараджаюцца свабоднымі і роўнымі ў сваёй годнасці і правах. Яны надзелены розумам і сумленнем.") == .Some(.Bel)
+    assert detect_lang("Сва људска бића рађају се слободна и једнака у достојанству и правима. Она су обдарена разумом и свешћу.") == .Some(.Srp)
+    assert detect_lang("Сите човечки суштества се раѓаат слободни и еднакви по достоинство и права. Тие се обдарени со разум и совест.") == .Some(.Mkd)
+}
+
+test "detect_arabic_persian_urdu" {
+    let ara: Info = detect("يولد جميع الناس أحراراً متساوين في الكرامة والحقوق. وقد وهبوا عقلاً وضميراً وعليهم أن يعامل بعضهم بعضاً بروح الإخاء.") ?? Info.new(.Latin, .Eng, 0.0)
+    assert ara.lang == .Ara && ara.script == .Arabic
+
+    let pes: Info = detect("همه افراد بشر آزاد به دنیا می‌آیند و از لحاظ حیثیت و حقوق با هم برابرند. همه دارای عقل و وجدان هستند و باید نسبت به یکدیگر با روح برادری رفتار کنند.") ?? Info.new(.Latin, .Eng, 0.0)
+    assert pes.lang == .Pes && pes.script == .Arabic
+
+    let urd: Info = detect("تمام انسان آزاد اور حقوق و عزت کے اعتبار سے برابر پیدا ہوئے ہیں۔ انہیں ضمیر اور عقل ودیعت ہوئی ہے۔ اس لئے انہیں ایک دوسرے کے ساتھ بھائی چارے کا سلوک کرنا چاہئے۔") ?? Info.new(.Latin, .Eng, 0.0)
+    assert urd.lang == .Urd && urd.script == .Arabic
+}
+
+test "detect_devanagari_hindi_marathi_nepali" {
+    let hin: Info = detect("सभी मनुष्यों को गौरव और अधिकारों के मामले में जन्मजात स्वतन्त्रता और समानता प्राप्त है। उन्हें बुद्धि और अन्तरात्मा की देन प्राप्त है।") ?? Info.new(.Latin, .Eng, 0.0)
+    assert hin.lang == .Hin && hin.script == .Devanagari
+
+    let mar: Info = detect("सर्व मानवी व्यक्ती जन्मतःच स्वतंत्र आहेत व त्यांना समान प्रतिष्ठा व समान अधिकार आहेत. त्यांना विचारशक्ती व सद्सद्विवेकबुद्धी लाभलेली आहे.") ?? Info.new(.Latin, .Eng, 0.0)
+    assert mar.lang == .Mar && mar.script == .Devanagari
+
+    let nep: Info = detect("सबै व्यक्तिहरू जन्मजात स्वतन्त्र हुन् ती सबैको समान अधिकार र महत्व छ। निजहरूमा विचार शक्ति र सद्विचार भएकोले निजहरूले आपसमा भातृत्वको भावनाबाट व्यवहार गर्नु पर्छ।") ?? Info.new(.Latin, .Eng, 0.0)
+    assert nep.lang == .Nep && nep.script == .Devanagari
+}
+
+test "detect_hebrew_and_yiddish" {
+    let heb: Info = detect("כל בני אדם נולדו בני חורין ושווים בערכם ובזכויותיהם. כולם חוננו בתבונה ובמצפון, לפיכך חובה עליהם לנהוג איש ברעהו ברוח של אחווה.") ?? Info.new(.Latin, .Eng, 0.0)
+    assert heb.lang == .Heb && heb.script == .Hebrew
+
+    let yid: Info = detect("יעדער מענטש ווערט געבוירן פֿרײַ און גלײַך אין כּבֿוד און רעכט. יעדער ווערט באַשאָנקן מיט פֿאַרשטאַנד און געוויסן.") ?? Info.new(.Latin, .Eng, 0.0)
+    assert yid.lang == .Yid && yid.script == .Hebrew
+}
+
+// ---------------------------------------------------------------------------
+// 6. Mandarin / Japanese Heuristic & All Single-Language Scripts
+// ---------------------------------------------------------------------------
+
+test "detect_mandarin_and_japanese_heuristic_thresholds" {
+    // Pure Chinese (0% kana) -> Cmn, confidence 1.0
+    let cmn: Info = detect("人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心，并应以兄弟关系的精神相对待。") ?? Info.new(.Latin, .Eng, 0.0)
+    assert cmn.script == .Mandarin && cmn.lang == .Cmn && cmn.confidence == 1.0 && cmn.is_reliable()
+
+    // Kanji + ~3% kana (1 hiragana + 29 kanji = 1/30 = 3.33% -> >0.02 and <=0.05 -> Cmn, 0.5)
+    let cmn_low: Info = detect("一二三四五六七八九十一二三四五六七八九十一二三四五六七八九あ") ?? Info.new(.Latin, .Eng, 0.0)
+    assert cmn_low.script == .Mandarin && cmn_low.lang == .Cmn && cmn_low.confidence == 0.5 && !cmn_low.is_reliable()
+
+    // Kanji + ~10% kana (1 hiragana + 9 kanji = 10% -> >0.05 and <=0.2 -> Jpn, 0.5)
+    let jpn_mid: Info = detect("日本語漢字表現文字構造の") ?? Info.new(.Latin, .Eng, 0.0)
+    assert jpn_mid.script == .Mandarin && jpn_mid.lang == .Jpn && jpn_mid.confidence == 0.5 && !jpn_mid.is_reliable()
+
+    // Kanji dominant + >20% kana (3 hiragana + 6 kanji = 33.3% -> >0.2 -> Jpn, 1.0)
+    let jpn_hi: Info = detect("日本語の文章は漢字と") ?? Info.new(.Latin, .Eng, 0.0)
+    assert jpn_hi.script == .Mandarin && jpn_hi.lang == .Jpn && jpn_hi.confidence == 1.0 && jpn_hi.is_reliable()
+
+    // Hiragana dominant -> Script.Hiragana, Lang.Jpn, 1.0
+    let hira: Info = detect("すべての人間は、生れながらにして自由であり、かつ、尊厳と権利とについて平等である。") ?? Info.new(.Latin, .Eng, 0.0)
+    assert hira.script == .Hiragana && hira.lang == .Jpn && hira.confidence == 1.0
+
+    // Katakana dominant -> Script.Katakana, Lang.Jpn, 1.0
+    let kata: Info = detect("コンピュータプログラミング言語のベンチマークテスト") ?? Info.new(.Latin, .Eng, 0.0)
+    assert kata.script == .Katakana && kata.lang == .Jpn && kata.confidence == 1.0
+}
+
+test "detect_all_single_language_scripts" {
+    assert detect("Όλοι οι άνθρωποι γεννιούνται ελεύθεροι και ίσοι.") == .Some(Info.new(.Greek, .Ell, 1.0))
+    assert detect("ყველა ადამიანი იბადება თავისუფალი და თანასწორი.") == .Some(Info.new(.Georgian, .Kat, 1.0))
+    assert detect("모든 인간은 태어날 때부터 자유로우며 그 존엄과 권리에 있어 동등하다.") == .Some(Info.new(.Hangul, .Kor, 1.0))
+    assert detect("সমস্ত মানুষ স্বাধীনভাবে সমান মর্যাদা এবং অধিকার নিয়ে জন্মগ্রহণ করে।") == .Some(Info.new(.Bengali, .Ben, 1.0))
+    assert detect("የሰው ልጅ ሁሉ ሲወለድ ነጻና በክብርና በመብትም እኩልነት ያለው ነው።") == .Some(Info.new(.Ethiopic, .Amh, 1.0))
+    assert detect("ಎಲ್ಲಾ ಮಾನವರೂ ಸ್ವತಂತ್ರರಾಗಿಯೇ ಜನಿಸಿದ್ದಾರೆ.") == .Some(Info.new(.Kannada, .Kan, 1.0))
+    assert detect("மனிதப் பிறவியினர் சகலரும் சுதந்திரமாகவே பிறக்கின்றனர்.") == .Some(Info.new(.Tamil, .Tam, 1.0))
+    assert detect("มนุษย์ทั้งปวงเกิดมามีอิสระและเสมอภาคกันในศักดิ์ศรีและสิทธิ") == .Some(Info.new(.Thai, .Tha, 1.0))
+    assert detect("પ્રતિષ્ઠા અને અધિકારોની દૃષ્ટિએ સર્વ માનવો જન્મથી સ્વતંત્ર અને સમાન હોય છે.") == .Some(Info.new(.Gujarati, .Guj, 1.0))
+    assert detect("ਸਾਰੇ ਇਨਸਾਨ ਆਜ਼ਾਦ ਅਤੇ ਹੱਕਾਂ ਤੇ ਇੱਜ਼ਤ ਦੇ ਲਿਹਾਜ਼ ਨਾਲ ਬਰਾਬਰ ਪੈਦਾ ਹੁੰਦੇ ਹਨ।") == .Some(Info.new(.Gurmukhi, .Pan, 1.0))
+    assert detect("ప్రతిపత్తిస్వత్వముల విషయమున మానవులెల్లరును జన్మతః స్వతంత్రులును సమానులును నగుదురు.") == .Some(Info.new(.Telugu, .Tel, 1.0))
+    assert detect("മനുഷ്യരെല്ലാവരും തുല്യാവകാശങ്ങളോടും അന്തസ്സോടും സ്വാതന്ത്ര്യത്തോടുംകൂടി ജനിച്ചിട്ടുള്ളവരാണ്.") == .Some(Info.new(.Malayalam, .Mal, 1.0))
+    assert detect("ସମସ୍ତ ମନୁଷ୍ୟ ଜନ୍ମକାଳରୁ ସ୍ୱାଧୀନ ଏବଂ ମର୍ଯ୍ୟାଦା ଓ ଅଧିକାରରେ ସମାନ।") == .Some(Info.new(.Oriya, .Ori, 1.0))
+    assert detect("လူတိုင်းသည် တူညီလွတ်လပ်သော ဂုဏ်သိက္ခာဖြင့်လည်းကောင်း") == .Some(Info.new(.Myanmar, .Mya, 1.0))
+    assert detect("සියලු මනුෂ්‍යයෝ නිදහස්ව උපත ලබා ඇත.") == .Some(Info.new(.Sinhala, .Sin, 1.0))
+    assert detect("មនុស្សទាំងអស់កើតមកមានសេរីភាពនិងភាពស្មើគ្នាក្នុងសេចក្ដីថ្លៃថ្នូរនិងសិទ្ធិ។") == .Some(Info.new(.Khmer, .Khm, 1.0))
+    assert detect("Բոլոր մարդիկ ծնվում են ազատ ու հավասար իրենց արժանապատվությամբ ու իրավունքներով։") == .Some(Info.new(.Armenian, .Hye, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// 7. Detector Allowlist & Denylist (Exact Upstream Parity Tests)
+// ---------------------------------------------------------------------------
+
+test "detector_upstream_i_am_begging_pardon_denylist" {
+    let text: str = "I am begging pardon"
+    // Without filter list -> upstream whatlang 0.18.0 returns Tgl with confidence ~0.1269123407513723!
+    let raw: Info = detect(text) ?? Info.new(.Thai, .Tha, 0.0)
+    assert raw.lang == .Tgl
+    let diff: f64 = raw.confidence - 0.1269123407513723
+    assert diff > -1e-12 && diff < 1e-12
+    assert !raw.is_reliable()
+
+    // With upstream denylist -> Eng!
+    let deny: [Lang; 7] = [.Jav, .Nld, .Uzb, .Swe, .Nob, .Tgl, .Cym]
+    let d: Detector = Detector.with_denylist(deny)
+    assert d.detect_lang(text) == .Some(.Eng)
+}
+
+test "detector_upstream_deny_all_script_langs_returns_none" {
+    let deny_heb: [Lang; 2] = [.Heb, .Yid]
+    assert Detector.with_denylist(deny_heb).detect("האקדמיה ללשון העברית") == .None
+
+    let cyr_langs: Vec<Lang> = Script.Cyrillic.langs()
+    assert Detector.with_denylist(cyr_langs).detect("Мы хотим видеть дальше, чем окна дома напротив") == .None
+
+    let lat_langs: Vec<Lang> = Script.Latin.langs()
+    assert Detector.with_denylist(lat_langs).detect("Mit dem Wissen wächst der Zweifel") == .None
+}
+
+test "detector_upstream_allowlist_and_mandarin_japanese" {
+    let allow: [Lang; 2] = [.Epo, .Ukr]
+    assert Detector.with_allowlist(allow).detect_lang("Mi ne scias!") == .Some(.Epo)
+
+    let only_eng_rus: [Lang; 2] = [.Eng, .Rus]
+    assert Detector.with_allowlist(only_eng_rus).detect_lang("That is not Russian") == .Some(.Eng)
+
+    let deny_eng_ita: [Lang; 2] = [.Eng, .Ita]
+    assert Detector.with_denylist(deny_eng_ita).detect_lang("Jen la trinkejo fermitis, ni iras tra mallumo kaj pluvo.") == .Some(.Epo)
+
+    // Mandarin/Japanese filter behavior matching upstream tests on "水"
+    let jpn_only: [Lang; 1] = [.Jpn]
+    let cmn_only: [Lang; 1] = [.Cmn]
+    assert Detector.with_allowlist(jpn_only).detect_lang("水") == .Some(.Jpn)
+    assert Detector.with_allowlist(cmn_only).detect_lang("水") == .Some(.Cmn)
+    assert Detector.with_denylist(jpn_only).detect_lang("水") == .Some(.Cmn)
+    assert Detector.with_denylist(cmn_only).detect_lang("水") == .Some(.Jpn)
+}
+
+test "detector_single_allowed_and_empty_allowlist" {
+    let empty: [Lang; 0] = []
+    let d_empty: Detector = Detector.with_allowlist(empty)
+    assert d_empty.detect("Hello world") == .None
+    assert d_empty.detect("Привет мир") == .None
+
+    let one_lat: [Lang; 1] = [.Por]
+    let d_one: Detector = Detector.with_allowlist(one_lat)
+    assert d_one.detect("Hello world") == .Some(Info.new(.Latin, .Por, 1.0))
+
+    let d_mod: Detector = Detector.new().deny_lang(.Eng).allow_lang(.Eng)
+    assert d_mod.is_allowed(.Eng)
+    assert !Detector.new().deny_lang(.Cym).is_allowed(.Cym)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Scoring Methods (Combined, Trigram, Alphabet) & Confidence Math
+// ---------------------------------------------------------------------------
+
+test "methods_trigram_and_alphabet_scoring" {
+    let d_trig: Detector = Detector.new().with_method(.Trigram)
+    let d_alpha: Detector = Detector.new().with_method(.Alphabet)
+
+    assert d_trig.detect_lang("Die Ordnung muss für immer in diesem Codebase bleiben") == .Some(.Deu)
+    assert d_trig.detect_lang("Además de todo lo anteriormente dicho, también encontramos nuevas soluciones.") == .Some(.Spa)
+
+    // Ukrainian-specific characters ('ї', 'є') uniquely select Ukr in Alphabet mode
+    let ukr_tied: Info = d_alpha.detect("Дуже цікаво і чудово") ?? Info.new(.Latin, .Eng, 1.0)
+    assert ukr_tied.script == .Cyrillic && ukr_tied.confidence == 0.0
+
+    let ukr_alpha: Info = d_alpha.detect("Дуже цікаво, їжа та єдність") ?? Info.new(.Latin, .Eng, 0.0)
+    assert ukr_alpha.lang == .Ukr && ukr_alpha.script == .Cyrillic && ukr_alpha.confidence == 1.0 && ukr_alpha.is_reliable()
+
+    // Vietnamese-specific diacritics strongly select Vie in Alphabet mode
+    let vie_alpha: Info = d_alpha.detect("Tiếng Việt rất đẹp và phong phú") ?? Info.new(.Latin, .Eng, 0.0)
+    assert vie_alpha.lang == .Vie && vie_alpha.script == .Latin
+
+    // Arabic/Devanagari/Hebrew mock alphabet returns confidence 0.0 when >= 2 langs allowed
+    let ara_alpha: Info = d_alpha.detect("السلام عليكم") ?? Info.new(.Latin, .Eng, 1.0)
+    assert ara_alpha.script == .Arabic && ara_alpha.confidence == 0.0
+}
+
+test "calculate_confidence_and_weight_exact_values" {
+    assert calculate_confidence(0.0, 0.0, 50u64) == 0.0
+    assert calculate_confidence(0.75, 0.0, 50u64) == 0.75
+    assert calculate_confidence(0.8, 0.8, 50u64) == 0.0
+    assert calculate_confidence(0.9, 0.5, 50u64) == 1.0
+
+    assert calc_alphabet_weight(0u64) == 2.0 / 3.0
+    assert calc_alphabet_weight(50u64) == 0.5
+    assert calc_alphabet_weight(100u64) == 1.0 / 3.0
+    assert calc_alphabet_weight(200u64) == 1.0 / 3.0
+}
+
+// ---------------------------------------------------------------------------
+// 9. Tier 1 (<=256B), Tier 2 (257..1024B), Tier 3 (>1024B + Rehash) & Invalid UTF-8
+// ---------------------------------------------------------------------------
+
+test "tier2_medium_text_257_to_1024_bytes" {
+    let text: str = "In computer science, natural language identification is the problem of determining which natural language given content is in. Computational approaches to this problem view it as a special case of text categorization, solved with various statistical methods such as character n-gram frequency profiles combined with script and alphabet heuristics. This paragraph is intentionally longer than two hundred and fifty-six bytes so that the detector exercises its medium stack-allocated hash table path without performing any heap allocations at all."
+    assert text.len() > 256u64 && text.len() <= 1024u64
+    let info: Info = detect(text) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Eng && info.script == .Latin && info.is_reliable()
+}
+
+test "tier3_large_document_and_rehash_over_1024_bytes" {
+    // Build a > 2500-byte Portuguese document with > 700 unique trigrams (tests Tier 3 + >600 cutoff)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p1: str = "A língua portuguesa é uma língua românica flexiva ocidental originada no galego-português falado no Reino da Galiza e no norte de Portugal. Com a criação do Reino de Portugal em 1139 e a expansão para o sul na Reconquista, ocorreu a difusão da língua pelas terras conquistadas. "
+    let p2: str = "Durante os séculos XV e XVI, com a era dos descobrimentos e as grandes navegações marítimas, o idioma espalhou-se por diversos continentes, chegando ao Brasil, Angola, Moçambique, Cabo Verde, Guiné-Bissau, São Tomé e Príncipe, Timor-Leste e Macau. "
+    let p3: str = "Atualmente, é uma das línguas mais faladas no mundo, destacando-se na literatura, na ciência, na música, no cinema e na comunicação digital contemporânea em todo o hemisfério sul e na Europa ocidental. "
+    let p4: str = "Os sistemas modernos de processamento de texto combinam análise estatística de trigramas, contagem de caracteres do alfabeto e detecção rápida do sistema de escrita Unicode para identificar documentos curtos ou extensos com altíssima precisão e confiabilidade. "
+    let r: u64 = 0u64
+    while r < 3u64 {
+        b.push_str(p1)
+        b.push_str(p2)
+        b.push_str(p3)
+        b.push_str(p4)
+        r += 1u64
+    }
+    assert b.len() > 2500u64
+    let info: Info = detect_bytes(b.view_of()) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.lang == .Por && info.script == .Latin && info.is_reliable()
+}
+
+test "tier3_rehash_many_unique_trigrams" {
+    // Construct a synthetic Latin text with > 2100 unique trigrams to force Tier 3 hash table resize!
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Prefix with clear English sentences so the language is unambiguous
+    let k: u64 = 0u64
+    while k < 20u64 {
+        b.push_str("the quick brown fox jumps over the lazy dog and returns with good news ")
+        k += 1u64
+    }
+    // Add 2400 distinct 3-letter words aaa..zzz separated by spaces
+    let a: u8 = 0u8
+    while a < 10u8 {
+        let c: u8 = 0u8
+        while c < 20u8 {
+            let d: u8 = 0u8
+            while d < 12u8 {
+                b.push_byte(0x61u8 + a)
+                b.push_byte(0x61u8 + c)
+                b.push_byte(0x61u8 + d)
+                b.push_byte(0x20u8)
+                d += 1u8
+            }
+            c += 1u8
+        }
+        a += 1u8
+    }
+    assert b.len() > 10_000u64
+    let info: Info = detect_bytes(b.view_of()) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.script == .Latin && info.lang == .Eng
+}
+
+test "detect_remaining_latin_languages_uzb_aze_lat_tuk_zul_sna_aka_jav" {
+    assert detect_lang("Hamma odamlar oʻz qadr-qimmati hamda huquqlarida erkin va teng boʻlib tugʻiladilar.") == .Some(.Uzb)
+    assert detect_lang("Bütün insanlar ləyaqət və hüquqlarına görə azad və bərabər doğulurlar. Onların şüurları və vicdanları var.") == .Some(.Aze)
+    assert detect_lang("Omnes homines dignitate et iure liberi et pares nascuntur, rationis et conscientiae participes sunt.") == .Some(.Lat)
+    assert detect_lang("Hemme adamlar öz mertebesi we hukuklary boýunça deňdirler we erkin bolup dünýä inýärler.") == .Some(.Tuk)
+    assert detect_lang("Bonke abantu bazalwa bekhululekile belingana ngesithunzi nangamalungelo. Bahlanganiswe wumcabango nonembeza.") == .Some(.Zul)
+    assert detect_lang("Vanhu vese vanoberekwa vakasununguka uyewo vakaenzana pahunhu nekodzero dzavo. Vanhu vese vane njere nehana.") == .Some(.Sna)
+    assert detect_lang("Wɔwo nnipa nyinaa sɛ wɔyɛ pɛ wɔ animuonyam ne ahofadi mu. Wɔwɔ adwene ne ahonim.") == .Some(.Aka)
+    assert detect_lang("Sabên uwong kalairaké kanthi mardika lan darbé martabat lan hak-hak kang padha. Kabèh pinaringan akal lan kalbu.") == .Some(.Jav)
+}
+
+test "detect_all_caps_latin_and_cyrillic_case_folding" {
+    assert detect_lang("THERE IS NO REASON NOT TO LEARN ESPERANTO. IT IS SIMPLE AND LOGICAL.") == .Some(.Eng)
+    assert detect_lang("ALÉM DE TUDO O QUE FOI DITO ANTERIORMENTE, TAMBÉM ENCONTRAMOS NOVAS SOLUÇÕES.") == .Some(.Por)
+    assert detect_lang("БЛАГОДАРЯ ЭСПЕРАНТО ВЫ ОБРЁТЕТЕ ДРУЗЕЙ ПО ВСЕМУ МИРУ И ОТКРОЕТЕ НОВЫЕ КУЛЬТУРЫ!") == .Some(.Rus)
+    assert detect_lang("ТА НІЧОГО, ВСЕ НОРМАЛЬНО. А В ТЕБЕ ЯК СПРАВИ СЬОГОДНІ?") == .Some(.Ukr)
+    assert detect_lang("İSTANBUL, TÜRKİYE'NİN EN KALABALIK ŞEHRİ VE KÜLTÜREL MERKEZİDİR.") == .Some(.Tur)
+}
+
+test "detect_script_simd_boundary_lengths_31_32_33_64" {
+    // 31 bytes (scalar), 32 bytes (1 SIMD chunk), 33 bytes (1 SIMD + 1 scalar), 64 bytes (2 SIMD chunks)
+    assert detect_script("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .Some(.Latin)
+    assert detect_script("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .Some(.Latin)
+    assert detect_script("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .Some(.Latin)
+    assert detect_script("The quick brown fox jumps over the lazy dog again and again now!") == .Some(.Latin)
+    // Non-ASCII inside a >= 32-byte ASCII buffer exercises SIMD leading-ASCII + scalar decode
+    assert detect_script("Hello world from São Paulo, Brasil and München, Deutschland!") == .Some(.Latin)
+    assert detect_script("12345678901234567890123456789012Привет всем друзьям!") == .Some(.Cyrillic)
+}
+
+test "detect_bytes_tier_boundaries_255_256_257_1024_1025" {
+    // Build exact lengths 255, 256 (Tier 1), 257, 1024 (Tier 2), and 1025 (Tier 3)
+    let unit: str = "the quick brown fox jumps over the lazy dog "
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while b.len() < 1100u64 {
+        b.push_str(unit)
+    }
+    let full: [u8] = b.view_of()
+    let i255: Info = detect_bytes(full[0u64..255u64]) ?? Info.new(.Thai, .Tha, 0.0)
+    let i256: Info = detect_bytes(full[0u64..256u64]) ?? Info.new(.Thai, .Tha, 0.0)
+    let i257: Info = detect_bytes(full[0u64..257u64]) ?? Info.new(.Thai, .Tha, 0.0)
+    let i1024: Info = detect_bytes(full[0u64..1024u64]) ?? Info.new(.Thai, .Tha, 0.0)
+    let i1025: Info = detect_bytes(full[0u64..1025u64]) ?? Info.new(.Thai, .Tha, 0.0)
+
+    assert i255.lang == .Eng && i256.lang == .Eng && i257.lang == .Eng
+    assert i1024.lang == .Eng && i1025.lang == .Eng
+    // Exact IEEE-754 confidence parity across Tier 1 (255, 256), Tier 2 (257, 1024), Tier 3 (1025)
+    assert i255.confidence - 0.6154374001522515 > -1e-12 && i255.confidence - 0.6154374001522515 < 1e-12
+    assert i256.confidence - 0.5982166905291818 > -1e-12 && i256.confidence - 0.5982166905291818 < 1e-12
+    assert i257.confidence - 0.1836547291092746 > -1e-12 && i257.confidence - 0.1836547291092746 < 1e-12
+    assert i1024.confidence - 0.6656582778449129 > -1e-12 && i1024.confidence - 0.6656582778449129 < 1e-12
+    assert i1025.confidence - 0.6682509842868792 > -1e-12 && i1025.confidence - 0.6682509842868792 < 1e-12
+}
+
+test "detect_single_char_and_short_tokens" {
+    let a: Info = detect("a") ?? Info.new(.Thai, .Tha, 1.0)
+    assert a.script == .Latin && a.confidence >= 0.0 && a.confidence <= 1.0
+
+    let ru: Info = detect("я") ?? Info.new(.Thai, .Tha, 1.0)
+    assert ru.script == .Cyrillic && ru.confidence >= 0.0 && ru.confidence <= 1.0
+
+    let zh: Info = detect("水") ?? Info.new(.Thai, .Tha, 0.0)
+    assert zh.script == .Mandarin && zh.lang == .Cmn && zh.confidence == 1.0
+
+    let el: Info = detect("Ω") ?? Info.new(.Thai, .Tha, 0.0)
+    assert el.script == .Greek && el.lang == .Ell && el.confidence == 1.0
+}
+
+test "detect_script_and_lang_parity_bytes_vs_str" {
+    let samples: [str; 6] = [
+        "There is no reason not to learn Esperanto.",
+        "Além de tudo que foi dito, encontramos boas soluções.",
+        "Благодаря Эсперанто вы обрётете друзей по всему миру!",
+        "يولد جميع الناس أحراراً متساوين في الكرامة والحقوق.",
+        "모든 인간은 태어날 때부터 자유로우며 동등하다.",
+        "9876543210 -- !?",
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let s: str = samples[i]
+        assert detect(s) == detect_bytes(s)
+        assert detect_lang(s) == detect_lang_bytes(s)
+        assert detect_script(s) == detect_script_bytes(s)
+        assert Detector.new().detect_script(s) == detect_script(s)
+        i += 1u64
+    }
+}
+
+test "invalid_utf8_bytes_zero_traps" {
+    let bad1: [u8; 6] = [0xFFu8, 0xFEu8, 0x80u8, 0xC0u8, 0xAFu8, 0xF5u8]
+    assert detect_script_bytes(bad1) == .None
+    assert detect_bytes(bad1) == .None
+
+    // Valid English surrounded by invalid UTF-8 bytes
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0xFFu8)
+    b.push_str("There is no reason not to learn languages and explore the world")
+    b.push_byte(0xE0u8)
+    b.push_byte(0x80u8)
+    let info: Info = detect_bytes(b.view_of()) ?? Info.new(.Thai, .Tha, 0.0)
+    assert info.script == .Latin && info.lang == .Eng
+}

@@ -1,0 +1,1299 @@
+/// High-performance natural language detection engine with 100% semantic parity
+/// against `whatlang 0.18.0` (combined alphabet + trigram scoring, Mandarin/Japanese
+/// heuristic, single-language script fast path, and zero-allocation stack paths for
+/// inputs up to 1,024 bytes with exact dynamic fallback for huge documents).
+namespace whatlang
+
+// ---------------------------------------------------------------------------
+// Confidence & Weight Functions (exact IEEE-754 parity with whatlang 0.18.0)
+// ---------------------------------------------------------------------------
+
+/// Calculates detection confidence in `[0.0, 1.0]` from the top two normalized
+/// scores and the number of trigrams (or characters in `Method.Alphabet`).
+pub fn calculate_confidence(highest_score: f64, second_score: f64, count: u64) -> f64 {
+    if highest_score == 0.0 {
+        return 0.0
+    }
+    if second_score == 0.0 {
+        return highest_score
+    }
+    let confident_rate: f64 = (3.0 / count.to_f64()) + 0.015
+    let rate: f64 = (highest_score - second_score) / second_score
+    if rate > confident_rate {
+        1.0
+    } else {
+        rate / confident_rate
+    }
+}
+
+@inline(always)
+priv fn calc_alphabet_weight(count: u64) -> f64 {
+    let w: f64 = -(count.to_f64() / 300.0) + (2.0 / 3.0)
+    let lo: f64 = 1.0 / 3.0
+    let hi: f64 = 2.0 / 3.0
+    if w < lo {
+        lo
+    } else if w > hi {
+        hi
+    } else {
+        w
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact Unicode 16.0 Lowercase Lookup (zero-alloc)
+// ---------------------------------------------------------------------------
+
+/// Lowercases a single Unicode scalar `cp` (1->1 mappings).
+/// Caller handles `U+0130` (`İ` -> `'i'` + `'\u{0307}'`) inline before calling.
+@inline(always)
+@overflow(wrap)
+priv fn to_lowercase_scalar(cp: u32) -> u32 {
+    if cp < 0x80u32 {
+        return if cp >= 0x41u32 && cp <= 0x5Au32 { cp + 0x20u32 } else { cp }
+    }
+    if cp < 0x100u32 {
+        return if cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32 { cp + 0x20u32 } else { cp }
+    }
+    if cp >= 0x0400u32 && cp <= 0x045Fu32 {
+        if cp <= 0x040Fu32 {
+            return cp + 0x50u32
+        }
+        if cp <= 0x042Fu32 {
+            return cp + 0x20u32
+        }
+        return cp
+    }
+    // Binary search in compact 184-run Unicode 16.0 lowercase table
+    let lo: u64 = 0u64
+    let hi: u64 = LOWER_RUNS_COUNT
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let off: u64 = mid * 12u64
+        let r_start: u32 = std.bytes.load_u32_le(LOWER_RUNS, off)
+        if cp < r_start {
+            hi = mid
+        } else {
+            let r_end: u32 = std.bytes.load_u32_le(LOWER_RUNS, off + 4u64)
+            if cp > r_end {
+                lo = mid + 1u64
+            } else {
+                let delta: u32 = std.bytes.load_u32_le(LOWER_RUNS, off + 8u64)
+                if delta == LOWER_ALT_PLUS1_SENTINEL {
+                    return if ((cp - r_start) & 1u32) == 0u32 { cp + 1u32 } else { cp }
+                }
+                return cp + delta
+            }
+        }
+    }
+    cp
+}
+
+// ---------------------------------------------------------------------------
+// Per-Script Character-ID & Alphabet Helpers
+// ---------------------------------------------------------------------------
+
+// Multi-language script indices:
+priv const MS_LATIN: u8 = 0u8
+priv const MS_CYRILLIC: u8 = 1u8
+priv const MS_ARABIC: u8 = 2u8
+priv const MS_DEVANAGARI: u8 = 3u8
+priv const MS_HEBREW: u8 = 4u8
+
+@inline(always)
+priv fn latin_alpha_non_ascii_idx(cp: u32) -> i64 {
+    if cp > 0x1EF9u32 {
+        return -1i64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = LATIN_ALPHA_NON_ASCII_LEN
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let cur: u32 = std.bytes.load_u16_le(LATIN_ALPHA_CHARS, mid * 2u64).to_u32()
+        if cp < cur {
+            hi = mid
+        } else if cp > cur {
+            lo = mid + 1u64
+        } else {
+            return mid.to_i64()
+        }
+    }
+    -1i64
+}
+
+@inline(always)
+priv fn trig_char_id(ms: u8, cp: u32) -> u8 {
+    if cp == 0x20u32 {
+        return 0u8
+    }
+    if ms == MS_LATIN {
+        if cp >= 0x61u32 && cp <= 0x7Au32 {
+            return (cp - 0x61u32 + 1u32).to_u8()
+        }
+        if cp < 0xDFu32 || cp > 0x2019u32 {
+            return 0xFFu8
+        }
+        let lo: u64 = 0u64
+        let hi: u64 = LATIN_TRIG_EXTRA_LEN
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1u64
+            let cur: u32 = std.bytes.load_u16_le(LATIN_TRIG_EXTRA_CHARS, mid * 2u64).to_u32()
+            if cp < cur {
+                hi = mid
+            } else if cp > cur {
+                lo = mid + 1u64
+            } else {
+                return (27u64 + mid).to_u8()
+            }
+        }
+        return 0xFFu8
+    }
+    if ms == MS_CYRILLIC {
+        if cp >= 0x0430u32 && cp <= 0x0491u32 {
+            return CYR_TRIG_CID[(cp - 0x0430u32).to_u64()]
+        }
+        if cp == 0x2010u32 {
+            return CYR_TRIG_HYPHEN_ID
+        }
+        return 0xFFu8
+    }
+    if ms == MS_ARABIC {
+        if cp >= 0x0600u32 && cp <= 0x06FFu32 {
+            return ARA_TRIG_CID[(cp - 0x0600u32).to_u64()]
+        }
+        if cp == 0x200Cu32 {
+            return ARA_TRIG_ZWNJ_ID
+        }
+        return 0xFFu8
+    }
+    if ms == MS_DEVANAGARI {
+        if cp >= 0x0900u32 && cp <= 0x097Fu32 {
+            return DEV_TRIG_CID[(cp - 0x0900u32).to_u64()]
+        }
+        return 0xFFu8
+    }
+    // MS_HEBREW
+    if cp >= 0x0590u32 && cp <= 0x05FFu32 {
+        return HEB_TRIG_CID[(cp - 0x0590u32).to_u64()]
+    }
+    0xFFu8
+}
+
+// ---------------------------------------------------------------------------
+// Trigram Key Packing, Hashing & In-Place Partial Introsort
+// ---------------------------------------------------------------------------
+
+/// Packs `(c1, c2, c3)` into a 63-bit key whose unsigned ordering is 100%
+/// identical to lexicographic `(c1, c2, c3)` comparison. Always `> 0`.
+@inline(always)
+@overflow(wrap)
+priv fn pack_trigram(c1: u32, c2: u32, c3: u32) -> u64 {
+    (c1.to_u64() << 42u64) | (c2.to_u64() << 21u64) | c3.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_trigram(k: u64) -> u64 {
+    let x: u64 = (k ^ (k >> 33u64)) * 0xFF51_AFD7_ED55_8CCDu64
+    x ^ (x >> 33u64)
+}
+
+/// Returns `true` if entry `a` must come strictly BEFORE entry `b` in
+/// `whatlang 0.18.0`'s descending `(count, trigram)` order.
+@inline(always)
+priv fn trig_comes_before(cnt_a: u32, key_a: u64, cnt_b: u32, key_b: u64) -> bool {
+    cnt_a > cnt_b || (cnt_a == cnt_b && key_a > key_b)
+}
+
+/// Insertion sort on `keys[lo..hi]` / `counts[lo..hi]` (descending `(count, key)`).
+@inline(always)
+priv fn insertion_sort_trigs(mut keys: [u64], mut counts: [u32], lo: u64, hi: u64) {
+    let i: u64 = lo + 1u64
+    while i < hi {
+        let k: u64 = keys[i]
+        let c: u32 = counts[i]
+        let j: u64 = i
+        while j > lo && trig_comes_before(c, k, counts[j - 1u64], keys[j - 1u64]) {
+            keys[j] = keys[j - 1u64]
+            counts[j] = counts[j - 1u64]
+            j -= 1u64
+        }
+        keys[j] = k
+        counts[j] = c
+        i += 1u64
+    }
+}
+
+/// Sift-down for max-heap (in reverse order, i.e., worst/smallest element at root
+/// so heapsort produces descending order).
+priv fn sift_down_trigs(mut keys: [u64], mut counts: [u32], base: u64, start: u64, len: u64) {
+    let root: u64 = start
+    while true {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= len {
+            break
+        }
+        // Pick the child that comes LATER (smaller (count, key)) for ascending extraction to end
+        let swap_idx: u64 = root
+        if trig_comes_before(counts[base + swap_idx], keys[base + swap_idx], counts[base + child], keys[base + child]) {
+            swap_idx = child
+        }
+        let right: u64 = child + 1u64
+        if right < len && trig_comes_before(counts[base + swap_idx], keys[base + swap_idx], counts[base + right], keys[base + right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tk: u64 = keys[base + root]
+        let tc: u32 = counts[base + root]
+        keys[base + root] = keys[base + swap_idx]
+        counts[base + root] = counts[base + swap_idx]
+        keys[base + swap_idx] = tk
+        counts[base + swap_idx] = tc
+        root = swap_idx
+    }
+}
+
+/// In-place heapsort fallback guaranteeing O(n log n) worst-case time.
+priv fn heapsort_trigs(mut keys: [u64], mut counts: [u32], lo: u64, hi: u64) {
+    let len: u64 = hi - lo
+    if len <= 1u64 {
+        return
+    }
+    let start: u64 = len >> 1u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_trigs(mut keys, mut counts, lo, start, len)
+    }
+    let end: u64 = len
+    while end > 1u64 {
+        end -= 1u64
+        let tk: u64 = keys[lo]
+        let tc: u32 = counts[lo]
+        keys[lo] = keys[lo + end]
+        counts[lo] = counts[lo + end]
+        keys[lo + end] = tk
+        counts[lo + end] = tc
+        sift_down_trigs(mut keys, mut counts, lo, 0u64, end)
+    }
+}
+
+/// In-place partial introsort sorting the top `min(n, TEXT_TRIGRAMS_SIZE)` entries
+/// into exact descending `(count, key)` order with zero heap allocations.
+priv fn sort_top_trigrams(mut keys: [u64], mut counts: [u32], n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    if n <= 20u64 {
+        insertion_sort_trigs(mut keys, mut counts, 0u64, n)
+        return
+    }
+    // Explicit stack of (lo, hi, depth) to avoid deep recursion on WASM32
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let st_dp: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    st_lo[0u64] = 0u64
+    st_hi[0u64] = n
+    st_dp[0u64] = 32u32
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let lo: u64 = st_lo[sp]
+        let hi: u64 = st_hi[sp]
+        let depth: u32 = st_dp[sp]
+
+        // Elements strictly at or beyond TEXT_TRIGRAMS_SIZE are never read
+        if lo >= TEXT_TRIGRAMS_SIZE {
+            continue
+        }
+        let len: u64 = hi - lo
+        if len <= 16u64 {
+            insertion_sort_trigs(mut keys, mut counts, lo, hi)
+            continue
+        }
+        if depth == 0u32 {
+            heapsort_trigs(mut keys, mut counts, lo, hi)
+            continue
+        }
+
+        // Median-of-3 pivot selection
+        let mid: u64 = lo + (len >> 1u64)
+        let last: u64 = hi - 1u64
+        if trig_comes_before(counts[mid], keys[mid], counts[lo], keys[lo]) {
+            let tk: u64 = keys[lo]; let tc: u32 = counts[lo]
+            keys[lo] = keys[mid]; counts[lo] = counts[mid]
+            keys[mid] = tk; counts[mid] = tc
+        }
+        if trig_comes_before(counts[last], keys[last], counts[lo], keys[lo]) {
+            let tk: u64 = keys[lo]; let tc: u32 = counts[lo]
+            keys[lo] = keys[last]; counts[lo] = counts[last]
+            keys[last] = tk; counts[last] = tc
+        }
+        if trig_comes_before(counts[last], keys[last], counts[mid], keys[mid]) {
+            let tk: u64 = keys[mid]; let tc: u32 = counts[mid]
+            keys[mid] = keys[last]; counts[mid] = counts[last]
+            keys[last] = tk; counts[last] = tc
+        }
+        let pk: u64 = keys[mid]
+        let pc: u32 = counts[mid]
+
+        // Hoare partition around (pc, pk)
+        let i: u64 = lo
+        let j: u64 = last
+        while true {
+            while trig_comes_before(counts[i], keys[i], pc, pk) {
+                i += 1u64
+            }
+            while trig_comes_before(pc, pk, counts[j], keys[j]) {
+                j -= 1u64
+            }
+            if i >= j {
+                break
+            }
+            let tk: u64 = keys[i]; let tc: u32 = counts[i]
+            keys[i] = keys[j]; counts[i] = counts[j]
+            keys[j] = tk; counts[j] = tc
+            i += 1u64
+            j -= 1u64
+        }
+        let split: u64 = j + 1u64
+        let next_depth: u32 = depth - 1u32
+        let left_len: u64 = split - lo
+        let right_len: u64 = hi - split
+        // Push larger partition first so stack depth stays <= O(log n)
+        if left_len > right_len {
+            if left_len > 1u64 && lo < TEXT_TRIGRAMS_SIZE {
+                st_lo[sp] = lo; st_hi[sp] = split; st_dp[sp] = next_depth; sp += 1u64
+            }
+            if right_len > 1u64 && split < TEXT_TRIGRAMS_SIZE {
+                st_lo[sp] = split; st_hi[sp] = hi; st_dp[sp] = next_depth; sp += 1u64
+            }
+        } else {
+            if right_len > 1u64 && split < TEXT_TRIGRAMS_SIZE {
+                st_lo[sp] = split; st_hi[sp] = hi; st_dp[sp] = next_depth; sp += 1u64
+            }
+            if left_len > 1u64 && lo < TEXT_TRIGRAMS_SIZE {
+                st_lo[sp] = lo; st_hi[sp] = split; st_dp[sp] = next_depth; sp += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inverted-Index Trigram Distance & Combined Finalizer
+// ---------------------------------------------------------------------------
+
+/// Scores the top `limit` (`<= 600`) text trigrams against the compact unified
+/// inverted index and computes exact combined/trigram/alphabet winner & confidence.
+@overflow(wrap)
+priv fn finalize_multi_script(
+    ms: u8,
+    script: Script,
+    allowed_mask: u64,
+    method: Method,
+    alpha_count: u64,
+    alpha_scores: [f64; 37],
+    keys: [u64],
+    unique_count: u64,
+) -> Option<Info> {
+    let n_langs: u64 = script.lang_count()
+    let limit: u64 = if unique_count < TEXT_TRIGRAMS_SIZE { unique_count } else { TEXT_TRIGRAMS_SIZE }
+
+    let dists: [i32; 37] = [0i32; 37]
+    if method != .Alphabet {
+        let base_count: u64 = if limit < 300u64 { limit } else { 300u64 }
+        let base_dist: i32 = (base_count * 300u64).to_i32()
+        let li: u64 = 0u64
+        while li < n_langs {
+            dists[li] = base_dist
+            li += 1u64
+        }
+
+        let bigram_base: u64 = match ms {
+            0u8 => TRIG_LATIN_BASE
+            1u8 => TRIG_CYRILLIC_BASE
+            2u8 => TRIG_ARABIC_BASE
+            3u8 => TRIG_DEVANAGARI_BASE
+            _ => TRIG_HEBREW_BASE
+        }
+        let stride: u64 = match ms {
+            0u8 => TRIG_LATIN_STRIDE
+            1u8 => TRIG_CYRILLIC_STRIDE
+            2u8 => TRIG_ARABIC_STRIDE
+            3u8 => TRIG_DEVANAGARI_STRIDE
+            _ => TRIG_HEBREW_STRIDE
+        }
+
+        let rank_n: u64 = 0u64
+        while rank_n < limit {
+            let k: u64 = keys[rank_n]
+            let c1: u32 = (k >> 42u64).to_u32()
+            let id1: u8 = trig_char_id(ms, c1)
+            if id1 != 0xFFu8 {
+                let c2: u32 = ((k >> 21u64) & 0x1F_FFFFu64).to_u32()
+                let id2: u8 = trig_char_id(ms, c2)
+                if id2 != 0xFFu8 {
+                    let c3: u32 = (k & 0x1F_FFFFu64).to_u32()
+                    let id3: u8 = trig_char_id(ms, c3)
+                    if id3 != 0xFFu8 {
+                        let bidx: u64 = bigram_base + id1.to_u64() * stride + id2.to_u64()
+                        let pair: u32 = std.bytes.load_u32_le(TRIG_BIGRAM_OFF, bidx * 2u64)
+                        let lo: u64 = (pair & 0xFFFFu32).to_u64()
+                        let hi: u64 = (pair >> 16u32).to_u64()
+                        let pos: u64 = lo
+                        while pos < hi {
+                            let cur_id3: u8 = TRIG_ID3[pos]
+                            if cur_id3 >= id3 {
+                                if cur_id3 == id3 {
+                                    let pp: u32 = std.bytes.load_u32_le(TRIG_POST_OFF, pos * 2u64)
+                                    let p_lo: u64 = (pp & 0xFFFFu32).to_u64()
+                                    let p_hi: u64 = (pp >> 16u32).to_u64()
+                                    let rn: i32 = rank_n.to_i32()
+                                    let p: u64 = p_lo
+                                    while p < p_hi {
+                                        let entry: u16 = std.bytes.load_u16_le(TRIG_POSTINGS, p * 2u64)
+                                        let lang_i: u64 = (entry >> 9u16).to_u64()
+                                        let prof_rank: i32 = (entry & 0x1FFu16).to_i32()
+                                        let diff: i32 = rn - prof_rank
+                                        let adiff: i32 = if diff < 0i32 { -diff } else { diff }
+                                        dists[lang_i] += adiff - 300i32
+                                        p += 1u64
+                                    }
+                                }
+                                break
+                            }
+                            pos += 1u64
+                        }
+                    }
+                }
+            }
+            rank_n += 1u64
+        }
+    }
+
+    let max_dist_u32: u32 = (limit * 300u64).to_u32()
+    let max_dist_f64: f64 = max_dist_u32.to_f64()
+    let alpha_weight: f64 = calc_alphabet_weight(alpha_count)
+    let trig_weight: f64 = 1.0 - alpha_weight
+
+    let best1_idx: u64 = 0u64
+    let best1_score: f64 = -1.0
+    let best2_score: f64 = -1.0
+    let seen_allowed: u64 = 0u64
+
+    let li: u64 = 0u64
+    while li < n_langs {
+        if ((allowed_mask >> li) & 1u64) != 0u64 {
+            let score: f64 = if method == .Alphabet {
+                alpha_scores[li]
+            } else {
+                let raw_d: i32 = dists[li]
+                let clamped_d: u32 = if raw_d < 0i32 {
+                    0u32
+                } else if raw_d > 90_000i32 {
+                    MAX_TOTAL_DISTANCE
+                } else {
+                    raw_d.to_u32()
+                }
+                let t_score: f64 = if max_dist_u32 == 0u32 {
+                    0.0
+                } else {
+                    (max_dist_u32 - clamped_d).to_f64() / max_dist_f64
+                }
+                if method == .Trigram {
+                    t_score
+                } else {
+                    alpha_scores[li] * alpha_weight + t_score * trig_weight
+                }
+            }
+            seen_allowed += 1u64
+            if score > best1_score {
+                best2_score = best1_score
+                best1_score = score
+                best1_idx = li
+            } else if score > best2_score {
+                best2_score = score
+            }
+        }
+        li += 1u64
+    }
+
+    if seen_allowed == 0u64 {
+        return .None
+    }
+    let .Some(winner) = script.lang_at(best1_idx) else {
+        return .None
+    }
+    let conf: f64 = if seen_allowed == 1u64 {
+        1.0
+    } else {
+        let conf_count: u64 = if method == .Alphabet { alpha_count } else { limit }
+        calculate_confidence(best1_score, best2_score, conf_count)
+    }
+    .Some(Info.new(script, winner, conf))
+}
+
+// ---------------------------------------------------------------------------
+// Alphabet Score Computation (Zero-Alloc, Latin & Cyrillic + Mock)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn finalize_latin_alpha(
+    alpha_count: u64,
+    hits: [u32; 167],
+    mut out_scores: [f64; 37],
+) {
+    if alpha_count == 0u64 {
+        return
+    }
+    let lang_scores: [u32; 37] = [0u32; 37]
+    let common_score: u32 = 0u32
+
+    // 26 ASCII a..z
+    let k: u64 = 0u64
+    while k < 26u64 {
+        let h: u32 = hits[k]
+        if h > 0u32 {
+            let mask: u64 = std.bytes.load_u64_le(LATIN_ALPHA_ASCII_MASKS, k * 8u64)
+            if mask == LATIN_ALL_LANGS_MASK {
+                common_score += h
+            } else {
+                let m: u64 = mask
+                while m != 0u64 {
+                    let bit: u64 = m.trailing_zeros()
+                    lang_scores[bit] += h
+                    m = m & (m - 1u64)
+                }
+            }
+        }
+        k += 1u64
+    }
+    // 141 non-ASCII Latin alphabet chars
+    let j: u64 = 0u64
+    while j < LATIN_ALPHA_NON_ASCII_LEN {
+        let h: u32 = hits[26u64 + j]
+        if h > 0u32 {
+            let m: u64 = std.bytes.load_u64_le(LATIN_ALPHA_MASKS, j * 8u64)
+            while m != 0u64 {
+                let bit: u64 = m.trailing_zeros()
+                lang_scores[bit] += h
+                m = m & (m - 1u64)
+            }
+        }
+        j += 1u64
+    }
+
+    let max_raw: u32 = alpha_count.to_u32()
+    let max_f64: f64 = alpha_count.to_f64()
+    let li: u64 = 0u64
+    while li < 37u64 {
+        let tot: u32 = lang_scores[li] + common_score
+        let raw: u32 = if tot > max_raw { tot - max_raw } else { 0u32 }
+        out_scores[li] = raw.to_f64() / max_f64
+        li += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn finalize_cyrillic_alpha(
+    alpha_count: u64,
+    hits: [u32; 167],
+    mut out_scores: [f64; 37],
+) {
+    if alpha_count == 0u64 {
+        return
+    }
+    let lang_scores: [u32; 6] = [0u32; 6]
+    let common_score: u32 = 0u32
+    let j: u64 = 0u64
+    while j < 98u64 {
+        let h: u32 = hits[j]
+        if h > 0u32 {
+            let mask: u8 = CYR_ALPHA_MASK[j]
+            if mask == 0x3Fu8 {
+                common_score += h
+            } else {
+                let m: u32 = mask.to_u32()
+                while m != 0u32 {
+                    let bit: u64 = m.trailing_zeros().to_u64()
+                    lang_scores[bit] += h
+                    m = m & (m - 1u32)
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    let max_raw: u32 = alpha_count.to_u32()
+    let max_f64: f64 = alpha_count.to_f64()
+    let li: u64 = 0u64
+    while li < 6u64 {
+        let tot: u32 = lang_scores[li] + common_score
+        let raw: u32 = if tot > max_raw { tot - max_raw } else { 0u32 }
+        out_scores[li] = raw.to_f64() / max_f64
+        li += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused Single-Pass Detection: Tier 1 (<=256B), Tier 2 (<=1024B), Tier 3 (>1024B)
+// ---------------------------------------------------------------------------
+
+/// Records one lowercased scalar into alphabet counters (if Latin or Cyrillic)
+/// and inserts any emitted trigram into a fixed stack open-addressing table.
+@inline(always)
+@overflow(wrap)
+priv fn stack_insert_trigram(
+    k: u64,
+    ht_mask: u64,
+    mut ht_idx: [u16],
+    mut keys: [u64],
+    mut counts: [u32],
+    unique_count: u64,
+) -> u64 {
+    let slot: u64 = hash_trigram(k) & ht_mask
+    while true {
+        let e: u16 = ht_idx[slot]
+        if e == 0u16 {
+            let idx: u64 = unique_count
+            ht_idx[slot] = (idx + 1u64).to_u16()
+            keys[idx] = k
+            counts[idx] = 1u32
+            return unique_count + 1u64
+        }
+        let idx: u64 = (e - 1u16).to_u64()
+        if keys[idx] == k {
+            counts[idx] += 1u32
+            return unique_count
+        }
+        slot = (slot + 1u64) & ht_mask
+    }
+    unique_count
+}
+
+/// Zero-allocation Tier 1 (input.len() <= 256 bytes, ~4 KiB stack table).
+@overflow(wrap)
+priv fn detect_multi_tier1(
+    input: [u8],
+    ms: u8,
+    script: Script,
+    allowed_mask: u64,
+    method: Method,
+) -> Option<Info> {
+    let ht_idx: [u16; 512] = [0u16; 512]
+    let keys: [u64; 256] = [0u64; 256]
+    let counts: [u32; 256] = [0u32; 256]
+    let unique_count: u64 = 0u64
+
+    let alpha_hits: [u32; 167] = [0u32; 167]
+    let alpha_count: u64 = 0u64
+
+    let need_trig: bool = method != .Alphabet
+    let need_lat_alpha: bool = method != .Trigram && ms == MS_LATIN
+    let need_cyr_alpha: bool = method != .Trigram && ms == MS_CYRILLIC
+
+    let c1: u32 = 0x20u32
+    let c2: u32 = 0x20u32
+    let has_c2: bool = false
+
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = input[i]
+        if b0 < 0x80u8 {
+            let lo: u8 = if b0 >= 0x41u8 && b0 <= 0x5Au8 { b0 + 0x20u8 } else { b0 }
+            let cur: u32 = lo.to_u32()
+            let is_letter: bool = lo >= 0x61u8 && lo <= 0x7Au8
+            let stop: bool = !is_letter && lo != 0x7Fu8
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if is_letter {
+                        alpha_hits[(lo - 0x61u8).to_u64()] += 2u32
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        unique_count = stack_insert_trigram(k, 511u64, mut ht_idx, mut keys, mut counts, unique_count)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            i += 1u64
+            continue
+        }
+        let dec: (u32, u64) = decode_utf8_at(input, i, n)
+        i = dec.1
+        let cp: u32 = 0u32
+        let has_second: bool = false
+        if dec.0 == 0x0130u32 {
+            cp = 0x69u32
+            has_second = true
+        } else {
+            cp = to_lowercase_scalar(dec.0)
+        }
+
+        // Feed primary scalar (and combining dot U+0307 if input was U+0130 'İ')
+        let step: u32 = 0u32
+        let cur: u32 = cp
+        while true {
+            let stop: bool = is_stop_char(cur)
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x61u32 && cur <= 0x7Au32 {
+                        alpha_hits[(cur - 0x61u32).to_u64()] += 2u32
+                    } else if cur >= 0x80u32 {
+                        let aidx: i64 = latin_alpha_non_ascii_idx(cur)
+                        if aidx >= 0i64 {
+                            alpha_hits[26u64 + aidx.to_u64()] += 2u32
+                        }
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x0430u32 && cur <= 0x0491u32 {
+                        alpha_hits[(cur - 0x0430u32).to_u64()] += 2u32
+                    }
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        unique_count = stack_insert_trigram(k, 511u64, mut ht_idx, mut keys, mut counts, unique_count)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            if !has_second || step == 1u32 {
+                break
+            }
+            cur = 0x0307u32
+            step = 1u32
+        }
+    }
+
+    // Trailing chained space ' ' (matching `chars_iter.chain(Some(' '))`)
+    if need_trig && has_c2 && c2 != 0x20u32 {
+        let k: u64 = pack_trigram(c1, c2, 0x20u32)
+        unique_count = stack_insert_trigram(k, 511u64, mut ht_idx, mut keys, mut counts, unique_count)
+    }
+
+    if need_trig {
+        sort_top_trigrams(mut keys, mut counts, unique_count)
+    }
+
+    let alpha_scores: [f64; 37] = [1.0; 37]
+    let final_alpha_count: u64 = 1u64
+    if need_lat_alpha {
+        finalize_latin_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    } else if need_cyr_alpha {
+        finalize_cyrillic_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    }
+
+    finalize_multi_script(ms, script, allowed_mask, method, final_alpha_count, alpha_scores, keys, unique_count)
+}
+
+/// Zero-allocation Tier 2 (256 < input.len() <= 1024 bytes, ~16 KiB stack table).
+@overflow(wrap)
+priv fn detect_multi_tier2(
+    input: [u8],
+    ms: u8,
+    script: Script,
+    allowed_mask: u64,
+    method: Method,
+) -> Option<Info> {
+    let ht_idx: [u16; 2048] = [0u16; 2048]
+    let keys: [u64; 1024] = [0u64; 1024]
+    let counts: [u32; 1024] = [0u32; 1024]
+    let unique_count: u64 = 0u64
+
+    let alpha_hits: [u32; 167] = [0u32; 167]
+    let alpha_count: u64 = 0u64
+
+    let need_trig: bool = method != .Alphabet
+    let need_lat_alpha: bool = method != .Trigram && ms == MS_LATIN
+    let need_cyr_alpha: bool = method != .Trigram && ms == MS_CYRILLIC
+
+    let c1: u32 = 0x20u32
+    let c2: u32 = 0x20u32
+    let has_c2: bool = false
+
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = input[i]
+        if b0 < 0x80u8 {
+            let lo: u8 = if b0 >= 0x41u8 && b0 <= 0x5Au8 { b0 + 0x20u8 } else { b0 }
+            let cur: u32 = lo.to_u32()
+            let is_letter: bool = lo >= 0x61u8 && lo <= 0x7Au8
+            let stop: bool = !is_letter && lo != 0x7Fu8
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if is_letter {
+                        alpha_hits[(lo - 0x61u8).to_u64()] += 2u32
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        unique_count = stack_insert_trigram(k, 2047u64, mut ht_idx, mut keys, mut counts, unique_count)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            i += 1u64
+            continue
+        }
+        let dec: (u32, u64) = decode_utf8_at(input, i, n)
+        i = dec.1
+        let cp: u32 = 0u32
+        let has_second: bool = false
+        if dec.0 == 0x0130u32 {
+            cp = 0x69u32
+            has_second = true
+        } else {
+            cp = to_lowercase_scalar(dec.0)
+        }
+
+        let step: u32 = 0u32
+        let cur: u32 = cp
+        while true {
+            let stop: bool = is_stop_char(cur)
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x61u32 && cur <= 0x7Au32 {
+                        alpha_hits[(cur - 0x61u32).to_u64()] += 2u32
+                    } else if cur >= 0x80u32 {
+                        let aidx: i64 = latin_alpha_non_ascii_idx(cur)
+                        if aidx >= 0i64 {
+                            alpha_hits[26u64 + aidx.to_u64()] += 2u32
+                        }
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x0430u32 && cur <= 0x0491u32 {
+                        alpha_hits[(cur - 0x0430u32).to_u64()] += 2u32
+                    }
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        unique_count = stack_insert_trigram(k, 2047u64, mut ht_idx, mut keys, mut counts, unique_count)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            if !has_second || step == 1u32 {
+                break
+            }
+            cur = 0x0307u32
+            step = 1u32
+        }
+    }
+
+    if need_trig && has_c2 && c2 != 0x20u32 {
+        let k: u64 = pack_trigram(c1, c2, 0x20u32)
+        unique_count = stack_insert_trigram(k, 2047u64, mut ht_idx, mut keys, mut counts, unique_count)
+    }
+
+    if need_trig {
+        sort_top_trigrams(mut keys, mut counts, unique_count)
+    }
+
+    let alpha_scores: [f64; 37] = [1.0; 37]
+    let final_alpha_count: u64 = 1u64
+    if need_lat_alpha {
+        finalize_latin_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    } else if need_cyr_alpha {
+        finalize_cyrillic_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    }
+
+    finalize_multi_script(ms, script, allowed_mask, method, final_alpha_count, alpha_scores, keys, unique_count)
+}
+
+/// Dynamic Tier 3 (input.len() > 1024 bytes): handles arbitrarily large texts
+/// with an auto-growing open-addressing hash table and exact parity.
+@overflow(wrap)
+priv fn vec_insert_trigram(
+    k: u64,
+    mut ht_idx: Vec<u32>,
+    mut keys: Vec<u64>,
+    mut counts: Vec<u32>,
+) {
+    let cap: u64 = ht_idx.len()
+    if keys.len() * 2u64 >= cap {
+        let new_cap: u64 = cap * 2u64
+        let new_mask: u64 = new_cap - 1u64
+        let new_ht: Vec<u32> = Vec.filled(new_cap, 0u32)
+        let idx: u64 = 0u64
+        let kn: u64 = keys.len()
+        while idx < kn {
+            let s: u64 = hash_trigram(keys[idx]) & new_mask
+            while new_ht[s] != 0u32 {
+                s = (s + 1u64) & new_mask
+            }
+            new_ht[s] = (idx + 1u64).to_u32()
+            idx += 1u64
+        }
+        ht_idx = move new_ht
+        cap = new_cap
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = hash_trigram(k) & mask
+    while true {
+        let e: u32 = ht_idx[slot]
+        if e == 0u32 {
+            let idx: u64 = keys.len()
+            ht_idx[slot] = (idx + 1u64).to_u32()
+            keys.push(k)
+            counts.push(1u32)
+            return
+        }
+        let idx: u64 = (e - 1u32).to_u64()
+        if keys[idx] == k {
+            counts[idx] += 1u32
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn detect_multi_tier3(
+    input: [u8],
+    ms: u8,
+    script: Script,
+    allowed_mask: u64,
+    method: Method,
+) -> Option<Info> {
+    let ht_idx: Vec<u32> = Vec.filled(4096u64, 0u32)
+    let keys: Vec<u64> = Vec.with_capacity(2048u64)
+    let counts: Vec<u32> = Vec.with_capacity(2048u64)
+
+    let alpha_hits: [u32; 167] = [0u32; 167]
+    let alpha_count: u64 = 0u64
+
+    let need_trig: bool = method != .Alphabet
+    let need_lat_alpha: bool = method != .Trigram && ms == MS_LATIN
+    let need_cyr_alpha: bool = method != .Trigram && ms == MS_CYRILLIC
+
+    let c1: u32 = 0x20u32
+    let c2: u32 = 0x20u32
+    let has_c2: bool = false
+
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = input[i]
+        if b0 < 0x80u8 {
+            let lo: u8 = if b0 >= 0x41u8 && b0 <= 0x5Au8 { b0 + 0x20u8 } else { b0 }
+            let cur: u32 = lo.to_u32()
+            let is_letter: bool = lo >= 0x61u8 && lo <= 0x7Au8
+            let stop: bool = !is_letter && lo != 0x7Fu8
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if is_letter {
+                        alpha_hits[(lo - 0x61u8).to_u64()] += 2u32
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        vec_insert_trigram(k, mut ht_idx, mut keys, mut counts)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            i += 1u64
+            continue
+        }
+        let dec: (u32, u64) = decode_utf8_at(input, i, n)
+        i = dec.1
+        let cp: u32 = 0u32
+        let has_second: bool = false
+        if dec.0 == 0x0130u32 {
+            cp = 0x69u32
+            has_second = true
+        } else {
+            cp = to_lowercase_scalar(dec.0)
+        }
+
+        let step: u32 = 0u32
+        let cur: u32 = cp
+        while true {
+            let stop: bool = is_stop_char(cur)
+            if !stop {
+                if need_lat_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x61u32 && cur <= 0x7Au32 {
+                        alpha_hits[(cur - 0x61u32).to_u64()] += 2u32
+                    } else if cur >= 0x80u32 {
+                        let aidx: i64 = latin_alpha_non_ascii_idx(cur)
+                        if aidx >= 0i64 {
+                            alpha_hits[26u64 + aidx.to_u64()] += 2u32
+                        }
+                    }
+                } else if need_cyr_alpha {
+                    alpha_count += 1u64
+                    if cur >= 0x0430u32 && cur <= 0x0491u32 {
+                        alpha_hits[(cur - 0x0430u32).to_u64()] += 2u32
+                    }
+                }
+            }
+            if need_trig {
+                let tc: u32 = if stop { 0x20u32 } else { cur }
+                if !has_c2 {
+                    c2 = tc
+                    has_c2 = true
+                } else {
+                    if !(c2 == 0x20u32 && (c1 == 0x20u32 || tc == 0x20u32)) {
+                        let k: u64 = pack_trigram(c1, c2, tc)
+                        vec_insert_trigram(k, mut ht_idx, mut keys, mut counts)
+                    }
+                    c1 = c2
+                    c2 = tc
+                }
+            }
+            if !has_second || step == 1u32 {
+                break
+            }
+            cur = 0x0307u32
+            step = 1u32
+        }
+    }
+
+    if need_trig && has_c2 && c2 != 0x20u32 {
+        let k: u64 = pack_trigram(c1, c2, 0x20u32)
+        vec_insert_trigram(k, mut ht_idx, mut keys, mut counts)
+    }
+
+    let unique_count: u64 = keys.len()
+    if need_trig {
+        sort_top_trigrams(mut keys.items.slice_mut(0u64, unique_count), mut counts.items.slice_mut(0u64, unique_count), unique_count)
+    }
+
+    let alpha_scores: [f64; 37] = [1.0; 37]
+    let final_alpha_count: u64 = 1u64
+    if need_lat_alpha {
+        finalize_latin_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    } else if need_cyr_alpha {
+        finalize_cyrillic_alpha(alpha_count, alpha_hits, mut alpha_scores)
+        final_alpha_count = alpha_count
+    }
+
+    finalize_multi_script(ms, script, allowed_mask, method, final_alpha_count, alpha_scores, keys.view_of(), unique_count)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level & Detector Detection Entry Points
+// ---------------------------------------------------------------------------
+
+/// Builds a compact per-script allowed bitmask (bit `li` = `script.langs()[li]` allowed)
+/// and returns `(mask, allowed_count, sole_lang_idx)`.
+@inline(always)
+priv fn script_allowed_mask(d: Detector, script: Script) -> (u64, u64, u64) {
+    let n: u64 = script.lang_count()
+    let mask: u64 = 0u64
+    let cnt: u64 = 0u64
+    let sole: u64 = 0u64
+    let li: u64 = 0u64
+    while li < n {
+        if script.lang_at(li) is .Some(l) && d.is_allowed(l) {
+            mask = mask | (1u64 << li)
+            cnt += 1u64
+            sole = li
+        }
+        li += 1u64
+    }
+    (mask, cnt, sole)
+}
+
+priv fn detect_mandarin_script(d: Detector, raw: RawScriptInfo) -> Info {
+    if d.is_allowed(.Cmn) {
+        let jpn_count: u32 = raw.katakana_count + raw.hiragana_count
+        let total: u32 = raw.mandarin_count + jpn_count
+        let jpn_pct: f64 = jpn_count.to_f64() / total.to_f64()
+        if jpn_pct > 0.2 {
+            Info.new(.Mandarin, .Jpn, 1.0)
+        } else if jpn_pct > 0.05 {
+            Info.new(.Mandarin, .Jpn, 0.5)
+        } else if jpn_pct > 0.02 {
+            Info.new(.Mandarin, .Cmn, 0.5)
+        } else {
+            Info.new(.Mandarin, .Cmn, 1.0)
+        }
+    } else {
+        Info.new(.Mandarin, .Jpn, 1.0)
+    }
+}
+
+/// Detects language, script, and confidence from UTF-8 bytes using detector `d`.
+/// Guaranteed `@budget(max_heap_allocs: 0)` for all inputs up to 1,024 bytes and
+/// for all single-language / Mandarin scripts of any length.
+pub fn Detector.detect_bytes(d: Detector, input: [u8]) -> Option<Info> {
+    let raw: RawScriptInfo = raw_detect_script_bytes(input)
+    let .Some(script) = raw.main else {
+        return .None
+    }
+
+    match script {
+        .Latin | .Cyrillic | .Arabic | .Devanagari | .Hebrew => {
+            let allow: (u64, u64, u64) = script_allowed_mask(d, script)
+            if allow.1 == 0u64 {
+                return .None
+            }
+            if allow.1 == 1u64 {
+                if script.lang_at(allow.2) is .Some(sole_lang) {
+                    return .Some(Info.new(script, sole_lang, 1.0))
+                }
+                return .None
+            }
+            let ms: u8 = match script {
+                .Latin => MS_LATIN
+                .Cyrillic => MS_CYRILLIC
+                .Arabic => MS_ARABIC
+                .Devanagari => MS_DEVANAGARI
+                _ => MS_HEBREW
+            }
+            let n: u64 = input.len()
+            if n <= 256u64 {
+                detect_multi_tier1(input, ms, script, allow.0, d.method)
+            } else if n <= 1024u64 {
+                detect_multi_tier2(input, ms, script, allow.0, d.method)
+            } else {
+                detect_multi_tier3(input, ms, script, allow.0, d.method)
+            }
+        }
+        .Mandarin => .Some(detect_mandarin_script(d, raw))
+        .Bengali => .Some(Info.new(.Bengali, .Ben, 1.0))
+        .Hangul => .Some(Info.new(.Hangul, .Kor, 1.0))
+        .Georgian => .Some(Info.new(.Georgian, .Kat, 1.0))
+        .Greek => .Some(Info.new(.Greek, .Ell, 1.0))
+        .Kannada => .Some(Info.new(.Kannada, .Kan, 1.0))
+        .Tamil => .Some(Info.new(.Tamil, .Tam, 1.0))
+        .Thai => .Some(Info.new(.Thai, .Tha, 1.0))
+        .Gujarati => .Some(Info.new(.Gujarati, .Guj, 1.0))
+        .Gurmukhi => .Some(Info.new(.Gurmukhi, .Pan, 1.0))
+        .Telugu => .Some(Info.new(.Telugu, .Tel, 1.0))
+        .Malayalam => .Some(Info.new(.Malayalam, .Mal, 1.0))
+        .Oriya => .Some(Info.new(.Oriya, .Ori, 1.0))
+        .Myanmar => .Some(Info.new(.Myanmar, .Mya, 1.0))
+        .Sinhala => .Some(Info.new(.Sinhala, .Sin, 1.0))
+        .Khmer => .Some(Info.new(.Khmer, .Khm, 1.0))
+        .Ethiopic => .Some(Info.new(.Ethiopic, .Amh, 1.0))
+        .Armenian => .Some(Info.new(.Armenian, .Hye, 1.0))
+        .Katakana => .Some(Info.new(.Katakana, .Jpn, 1.0))
+        .Hiragana => .Some(Info.new(.Hiragana, .Jpn, 1.0))
+    }
+}
+
+/// Detects language, script, and confidence from `text` using detector `d`.
+@inline(always)
+pub fn Detector.detect(d: Detector, text: str) -> Option<Info> {
+    d.detect_bytes(text)
+}
+
+/// Detects only the language from UTF-8 bytes using detector `d`.
+@inline(always)
+pub fn Detector.detect_lang_bytes(d: Detector, input: [u8]) -> Option<Lang> {
+    if d.detect_bytes(input) is .Some(info) {
+        .Some(info.lang)
+    } else {
+        .None
+    }
+}
+
+/// Detects only the language from `text` using detector `d`.
+@inline(always)
+pub fn Detector.detect_lang(d: Detector, text: str) -> Option<Lang> {
+    d.detect_lang_bytes(text)
+}
+
+/// Detects only the Unicode writing system from UTF-8 bytes.
+@inline(always)
+pub fn Detector.detect_script_bytes(d: Detector, input: [u8]) -> Option<Script> {
+    let _ = d
+    detect_script_bytes(input)
+}
+
+/// Detects only the Unicode writing system from `text`.
+@inline(always)
+pub fn Detector.detect_script(d: Detector, text: str) -> Option<Script> {
+    let _ = d
+    detect_script_bytes(text)
+}
+
+/// Detects language, script, and confidence from UTF-8 bytes using default options.
+@inline(always)
+pub fn detect_bytes(input: [u8]) -> Option<Info> {
+    Detector.new().detect_bytes(input)
+}
+
+/// Detects language, script, and confidence from `text` using default options.
+@inline(always)
+pub fn detect(text: str) -> Option<Info> {
+    Detector.new().detect_bytes(text)
+}
+
+/// Detects only the language from UTF-8 bytes using default options.
+@inline(always)
+pub fn detect_lang_bytes(input: [u8]) -> Option<Lang> {
+    Detector.new().detect_lang_bytes(input)
+}
+
+/// Detects only the language from `text` using default options.
+@inline(always)
+pub fn detect_lang(text: str) -> Option<Lang> {
+    Detector.new().detect_lang_bytes(text)
+}
