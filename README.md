@@ -1,8 +1,18 @@
 # `whatlang` — Pure Blood Natural Language & Unicode Script Detection
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/whatlang@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/whatlang/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/whatlang/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/whatlang@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/whatlang/](https://blood-libs.github.io/whatlang/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 5.319 ms | 35.084 ms | **Blood 6.60× faster** |
+| WASM32 `Oz` gz | 62.5 KiB | 72.1 KiB | -13% |
+| Native ELF / RSS | 268.9 KiB / 2204 KiB | 556.6 KiB / 2664 KiB | -52% ELF |
+| LLVM Tests | 60/60 passed (0.79s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, high-performance **natural language and Unicode writing system detection library**
 in pure **Blood `v0.0.26`** with full semantic parity against
