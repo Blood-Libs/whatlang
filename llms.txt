@@ -1,0 +1,25 @@
+# whatlang (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep 70-language & 25-script natural language detector: compact 89.6 KiB inverted trigram index, SIMD u8x32 script scan, stack hash table @budget(max_heap_allocs: 0) & 100% whatlang 0.18.0 parity
+
+- Version: v0.1.0
+- Package name: whatlang
+- Install: `blood pkg add github:Blood-Libs/whatlang@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/whatlang
+- Docs: https://blood-libs.github.io/whatlang/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 5.319 ms vs Rust 35.08 ms (6.60x Rust/Blood)
+- WASM32: Blood 6.101 ms vs Rust 50.79 ms
+- Native ELF: Blood 268.9 KiB vs Rust 556.6 KiB (-52%)
+- Peak RSS: Blood 2204 KiB vs Rust 2664 KiB (-17%)
+
+## Modules (4 source files, 3761 LOC, 33 pub fn)
+- `detect.blood` (1299 LOC, 5 pub fn, 0 pub types)
+- `scripts.blood` (510 LOC, 28 pub fn, 0 pub types)
+- `tables.blood` (50 LOC, 0 pub fn, 0 pub types)
+- `types.blood` (904 LOC, 0 pub fn, 13 pub types)
